@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.egg-info/
+native/build/
+.DS_Store

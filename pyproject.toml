@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "argus-core"
+version = "0.1.0"
+description = "Minimal, general GPU hardware telemetry primitives for Hopper (sm_90) and Blackwell (sm_100/120)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.scripts]
+argus = "argus.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["argus*"]
