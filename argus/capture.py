@@ -165,9 +165,23 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
     return out_dir
 
 
-def list_metrics(mode: str = "range", filt: str = "") -> list[str]:
+def _is_priv_error(rc: int, stderr: str) -> bool:
+    if rc == 120 or "INSUFFICIENT_PRIVILEGES" in stderr:
+        return True
+    try:
+        params = Path("/proc/driver/nvidia/params").read_text()
+        if "RmProfilingAdminOnly: 1" in params and os.geteuid() != 0:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def list_metrics(mode: str = "range", filt: str = "", *, _exe: Path | None = None) -> list[str]:
     """List all supported CUPTI base metrics on the live GPU."""
-    exe = native_dir() / "argus_metrics"
+    exe = _exe if _exe is not None else (native_dir() / "argus_metrics")
+    if not exe.exists():
+        raise RuntimeError(f"{exe} not found — run `python3 -m argus build` first")
     env = dict(os.environ)
     cl = find_cupti_lib()
     if cl:
@@ -175,5 +189,13 @@ def list_metrics(mode: str = "range", filt: str = "") -> list[str]:
     args = [str(exe), "--pm" if mode == "pm" else "--range"]
     if filt:
         args.append(filt)
-    r = subprocess.run(args, env=env, capture_output=True, text=True, check=True)
+    r = subprocess.run(args, env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        parts = [f"argus_metrics failed (exit {r.returncode})"]
+        err = (r.stderr or "").strip()
+        if err:
+            parts.append(err)
+        if _is_priv_error(r.returncode, err):
+            parts.append("Hint: run with sudo or set NVreg_RestrictProfilingToAdminUsers=0")
+        raise RuntimeError("\n".join(parts))
     return [line for line in r.stdout.splitlines() if line]

@@ -45,7 +45,13 @@ static bool pc_setup(CUcontext ctx) {
     g_ctx = ctx;
     mkdir(g_dir.c_str(), 0755);
     CUpti_PCSamplingEnableParams e = {CUpti_PCSamplingEnableParamsSize}; e.ctx = ctx;
-    if (cuptiPCSamplingEnable(&e) != CUPTI_SUCCESS) return false;
+    CUptiResult er = cuptiPCSamplingEnable(&e);
+    if (er != CUPTI_SUCCESS) {
+        const char* es = "?"; cuptiGetResultString(er, &es);
+        fprintf(stderr, "[argus-pc] cuptiPCSamplingEnable failed: %s (%d)%s\n", es, (int)er,
+                er == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES ? " — run with sudo or set NVreg_RestrictProfilingToAdminUsers=0" : "");
+        return false;
+    }
 
     size_t n = 0;
     CUpti_PCSamplingGetNumStallReasonsParams nr = {CUpti_PCSamplingGetNumStallReasonsParamsSize};

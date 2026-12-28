@@ -117,7 +117,22 @@ def test_lopdata_xor_and_units_bin_and_sql() -> None:
         assert ops_q == [{"name": "gemm_0", "sm__cycles_active_sum": 400.0}]
 
 
+def test_list_metrics_surfaces_stderr_and_priv_hint() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        fake = Path(td) / "argus_metrics"
+        fake.write_text("#!/bin/sh\necho '[argus-metrics] cuptiProfilerGetCounterAvailability failed: CUPTI_ERROR_INSUFFICIENT_PRIVILEGES (35)' >&2\nexit 120\n")
+        fake.chmod(0o755)
+        try:
+            argus.list_metrics(_exe=fake)
+            assert False, "expected RuntimeError"
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "CUPTI_ERROR_INSUFFICIENT_PRIVILEGES" in msg
+            assert "NVreg_RestrictProfilingToAdminUsers=0" in msg
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
+    test_list_metrics_surfaces_stderr_and_priv_hint()
     print("ALL argus-core unit tests PASSED!")

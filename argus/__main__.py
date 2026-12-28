@@ -69,8 +69,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "metrics":
-        for m in list_metrics(mode=args.mode, filt=args.filter):
-            print(m)
+        try:
+            for m in list_metrics(mode=args.mode, filt=args.filter):
+                print(m)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd == "info":

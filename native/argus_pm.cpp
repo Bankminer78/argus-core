@@ -305,17 +305,29 @@ static bool setup_pm(CUcontext ctx) {
     if (cuptiDeviceGetChipName(&cn) != CUPTI_SUCCESS) return false;
     g_chip = cn.pChipName;
 
+    auto log_err = [](const char* what, CUptiResult r) {
+        const char* s = "?"; cuptiGetResultString(r, &s);
+        fprintf(stderr, "[argus-pm] %s failed: %s (%d)%s\n", what, s, (int)r,
+                r == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES ? " — run with sudo or set NVreg_RestrictProfilingToAdminUsers=0" : "");
+        return false;
+    };
     bool is_range = (g_mode == "range");
     if (is_range) {
         CUpti_Profiler_GetCounterAvailability_Params ca = {CUpti_Profiler_GetCounterAvailability_Params_STRUCT_SIZE};
-        ca.ctx = ctx; cuptiProfilerGetCounterAvailability(&ca);
+        ca.ctx = ctx;
+        CUptiResult r = cuptiProfilerGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return log_err("cuptiProfilerGetCounterAvailability", r);
         g_avail.resize(ca.counterAvailabilityImageSize); ca.pCounterAvailabilityImage = g_avail.data();
-        if (cuptiProfilerGetCounterAvailability(&ca) != CUPTI_SUCCESS) return false;
+        r = cuptiProfilerGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return log_err("cuptiProfilerGetCounterAvailability", r);
     } else {
         CUpti_PmSampling_GetCounterAvailability_Params ca = {CUpti_PmSampling_GetCounterAvailability_Params_STRUCT_SIZE};
-        ca.deviceIndex = 0; cuptiPmSamplingGetCounterAvailability(&ca);
+        ca.deviceIndex = 0;
+        CUptiResult r = cuptiPmSamplingGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return log_err("cuptiPmSamplingGetCounterAvailability", r);
         g_avail.resize(ca.counterAvailabilityImageSize); ca.pCounterAvailabilityImage = g_avail.data();
-        if (cuptiPmSamplingGetCounterAvailability(&ca) != CUPTI_SUCCESS) return false;
+        r = cuptiPmSamplingGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return log_err("cuptiPmSamplingGetCounterAvailability", r);
     }
 
     std::string def_m = is_range

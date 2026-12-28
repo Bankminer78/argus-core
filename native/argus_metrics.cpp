@@ -10,6 +10,13 @@
 #include <string>
 #include <vector>
 
+static int fail_cupti(const char* what, CUptiResult r) {
+    const char* s = "?";
+    cuptiGetResultString(r, &s);
+    fprintf(stderr, "[argus-metrics] %s failed: %s (%d)\n", what, s, (int)r);
+    return (r == CUPTI_ERROR_INSUFFICIENT_PRIVILEGES) ? 120 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "range";
     std::string filt;
@@ -18,33 +25,51 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--range")) mode = "range";
         else filt = argv[i];
     }
-    cuInit(0);
-    CUdevice dev = 0; cuDeviceGet(&dev, 0);
-    CUcontext ctx = nullptr; cuDevicePrimaryCtxRetain(&ctx, dev); cuCtxSetCurrent(ctx);
+    if (cuInit(0) != CUDA_SUCCESS) { fprintf(stderr, "[argus-metrics] cuInit failed\n"); return 1; }
+    CUdevice dev = 0;
+    if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS) { fprintf(stderr, "[argus-metrics] cuDeviceGet(0) failed\n"); return 1; }
+    CUcontext ctx = nullptr;
+    if (cuDevicePrimaryCtxRetain(&ctx, dev) != CUDA_SUCCESS || cuCtxSetCurrent(ctx) != CUDA_SUCCESS) {
+        fprintf(stderr, "[argus-metrics] failed to create CUDA context\n");
+        return 1;
+    }
 
     CUpti_Profiler_Initialize_Params pi = {CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
-    if (cuptiProfilerInitialize(&pi) != CUPTI_SUCCESS) { fprintf(stderr, "cuptiProfilerInitialize failed\n"); return 1; }
-    CUpti_Device_GetChipName_Params cn = {CUpti_Device_GetChipName_Params_STRUCT_SIZE}; cn.deviceIndex = 0;
-    cuptiDeviceGetChipName(&cn);
+    CUptiResult r = cuptiProfilerInitialize(&pi);
+    if (r != CUPTI_SUCCESS) return fail_cupti("cuptiProfilerInitialize", r);
+
+    CUpti_Device_GetChipName_Params cn = {CUpti_Device_GetChipName_Params_STRUCT_SIZE};
+    cn.deviceIndex = 0;
+    r = cuptiDeviceGetChipName(&cn);
+    if (r != CUPTI_SUCCESS) return fail_cupti("cuptiDeviceGetChipName", r);
 
     std::vector<uint8_t> avail;
     if (mode == "pm") {
         CUpti_PmSampling_GetCounterAvailability_Params ca = {CUpti_PmSampling_GetCounterAvailability_Params_STRUCT_SIZE};
-        ca.deviceIndex = 0; cuptiPmSamplingGetCounterAvailability(&ca);
-        avail.resize(ca.counterAvailabilityImageSize); ca.pCounterAvailabilityImage = avail.data();
-        cuptiPmSamplingGetCounterAvailability(&ca);
+        ca.deviceIndex = 0;
+        r = cuptiPmSamplingGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return fail_cupti("cuptiPmSamplingGetCounterAvailability", r);
+        avail.resize(ca.counterAvailabilityImageSize);
+        ca.pCounterAvailabilityImage = avail.data();
+        r = cuptiPmSamplingGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return fail_cupti("cuptiPmSamplingGetCounterAvailability", r);
     } else {
         CUpti_Profiler_GetCounterAvailability_Params ca = {CUpti_Profiler_GetCounterAvailability_Params_STRUCT_SIZE};
-        ca.ctx = ctx; cuptiProfilerGetCounterAvailability(&ca);
-        avail.resize(ca.counterAvailabilityImageSize); ca.pCounterAvailabilityImage = avail.data();
-        cuptiProfilerGetCounterAvailability(&ca);
+        ca.ctx = ctx;
+        r = cuptiProfilerGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return fail_cupti("cuptiProfilerGetCounterAvailability", r);
+        avail.resize(ca.counterAvailabilityImageSize);
+        ca.pCounterAvailabilityImage = avail.data();
+        r = cuptiProfilerGetCounterAvailability(&ca);
+        if (r != CUPTI_SUCCESS) return fail_cupti("cuptiProfilerGetCounterAvailability", r);
     }
 
     CUpti_Profiler_Host_Initialize_Params hi = {CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
     hi.profilerType = (mode == "pm") ? CUPTI_PROFILER_TYPE_PM_SAMPLING : CUPTI_PROFILER_TYPE_RANGE_PROFILER;
     hi.pChipName = cn.pChipName;
     hi.pCounterAvailabilityImage = avail.data();
-    if (cuptiProfilerHostInitialize(&hi) != CUPTI_SUCCESS) { fprintf(stderr, "HostInitialize failed\n"); return 1; }
+    r = cuptiProfilerHostInitialize(&hi);
+    if (r != CUPTI_SUCCESS) return fail_cupti("cuptiProfilerHostInitialize", r);
 
     for (CUpti_MetricType mt : {CUPTI_METRIC_TYPE_COUNTER, CUPTI_METRIC_TYPE_RATIO, CUPTI_METRIC_TYPE_THROUGHPUT}) {
         CUpti_Profiler_Host_GetBaseMetrics_Params bm = {CUpti_Profiler_Host_GetBaseMetrics_Params_STRUCT_SIZE};
