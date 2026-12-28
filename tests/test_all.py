@@ -131,8 +131,35 @@ def test_list_metrics_surfaces_stderr_and_priv_hint() -> None:
             assert "NVreg_RestrictProfilingToAdminUsers=0" in msg
 
 
+def test_shared_lock_single_inode_and_mutual_exclusion() -> None:
+    import fcntl, os, stat
+    from argus.capture import open_lock_fd
+    with tempfile.TemporaryDirectory() as td:
+        lp = Path(td) / "argus.lock"
+        fd1 = open_lock_fd(str(lp))
+        try:
+            assert (stat.S_IMODE(os.fstat(fd1).st_mode) & 0o666) == 0o666
+            fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Even if file is narrowed to 0o444, second caller opens the SAME inode via O_RDONLY and blocks on flock
+            os.chmod(lp, 0o444)
+            fd2 = open_lock_fd(str(lp))
+            try:
+                assert os.fstat(fd1).st_ino == os.fstat(fd2).st_ino
+                try:
+                    fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assert False, "expected BlockingIOError on shared lock"
+                except BlockingIOError:
+                    pass
+            finally:
+                os.close(fd2)
+        finally:
+            fcntl.flock(fd1, fcntl.LOCK_UN)
+            os.close(fd1)
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
     test_list_metrics_surfaces_stderr_and_priv_hint()
+    test_shared_lock_single_inode_and_mutual_exclusion()
     print("ALL argus-core unit tests PASSED!")

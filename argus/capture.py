@@ -118,6 +118,31 @@ def _is_void_capture(out_dir: Path, tag: str, mode: str) -> bool:
     return not any(r.get("samples", 0) > 0 for r in rows)
 
 
+def open_lock_fd(path_str: str) -> int:
+    """Open a shared lock file usable by both root and non-root callers on sticky /tmp.
+
+    Opening an existing file with O_RDONLY (no O_CREAT) avoids Linux fs.protected_regular=2
+    EACCES when root opens a user-owned file in /tmp, and works even on a 0644 root-owned file.
+    flock(2) enforces mutual exclusion identically on O_RDONLY and O_RDWR descriptors.
+    Never silently falls back to a different lock path (which would break mutual exclusion).
+    """
+    try:
+        return os.open(path_str, os.O_RDONLY)
+    except FileNotFoundError:
+        pass
+    try:
+        fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o666)
+        try:
+            os.fchmod(fd, 0o666)
+        except OSError:
+            pass
+        return fd
+    except FileExistsError:
+        return os.open(path_str, os.O_RDONLY)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot open lock file {path_str!r}: {exc} (pass --lock '' to disable)") from exc
+
+
 def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "cap",
             lock_path: str | None = "/tmp/argus.lock", retries: int = 3,
             manifest: str | Path | None = None, dump_sass: bool = True, **kwargs) -> Path:
@@ -139,22 +164,19 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             lf.unlink()
         return subprocess.run(cmd, env=env).returncode
 
-    def _open_lock(path_str: str):
-        try:
-            return open(path_str, "a+")
-        except PermissionError:
-            return open("/dev/shm/argus.lock", "a+")
-
     last_rc = 0
     attempts = max(1, retries) if mode in ("pm", "pc", "pc+rm") else 1
     for attempt in range(attempts):
         if lock_file:
-            with _open_lock(lock_file) as lk:
-                fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            lk_fd = open_lock_fd(lock_file)
+            try:
+                fcntl.flock(lk_fd, fcntl.LOCK_EX)
                 try:
                     last_rc = _run_once()
                 finally:
-                    fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lk_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lk_fd)
         else:
             last_rc = _run_once()
         if last_rc == 0 and not _is_void_capture(out_dir, tag, mode):
