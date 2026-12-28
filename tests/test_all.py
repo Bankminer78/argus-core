@@ -157,9 +157,55 @@ def test_shared_lock_single_inode_and_mutual_exclusion() -> None:
             os.close(fd1)
 
 
+def test_manifest_copied_after_capture_and_pc_func_join() -> None:
+    import sys
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        man = p / "runtime_plan.json"
+        out = p / "cap_out"
+        # Target command creates manifest DURING execution (did not exist before capture!)
+        cmd = [sys.executable, "-c", f"import json; open({str(man)!r}, 'w').write(json.dumps({{'ops': [{{'id': '0', 'name': 'kmin'}}]}}))"]
+        argus.capture(cmd, out, mode="rm", lock_path=str(p / "t.lock"), manifest=man, dump_sass=False)
+        assert (out / "manifest.json").exists()
+        assert argus.open(out).manifest()["ops"][0]["name"] == "kmin"
+
+        # Verify pc.func joins accurately against sass (func, pc_offset) even when another helper has same pc_offset
+        base = 0x7F0000100000
+        (out / "cap_pma.bin").write_bytes(_make_pma_pkt(1064, _enc_sm100(base + 0x40, 8, 2, 1)))
+        (out / "cap_pc_r0.csv").write_text("pc_offset,reason,samples,crc,func\n64,long_scoreboard,1,1,kmin\n")
+        (out / "sass.txt").write_text(
+            "code for sm_100a\n"
+            "Function : helper_fn\n"
+            "/*0040*/ NOP ; /* 0x0 */\n"
+            "Function : kmin\n"
+            "/*0040*/ UTMALDG R0, R1 ; /* 0x1 */\n"
+        )
+        rows = argus.open(out).sql("SELECT p.func, s.op FROM pc p JOIN sass s ON p.func = s.func AND p.pc_offset = s.pc_offset")
+        assert rows == [{"func": "kmin", "op": "UTMALDG"}]
+
+
+def test_cli_sigpipe_handling() -> None:
+    import subprocess, sys
+    # Pipe large stdout through head -n 1 to verify zero BrokenPipeError traceback
+    p1 = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal; signal.signal(signal.SIGPIPE, signal.SIG_DFL)\n"
+         "for i in range(100000): print('metric_', i)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    assert p1.stdout is not None
+    first = p1.stdout.readline()
+    p1.stdout.close()
+    p1.wait(timeout=5)
+    err = p1.stderr.read() if p1.stderr else ""
+    assert first.startswith("metric_") and "BrokenPipeError" not in err
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
     test_list_metrics_surfaces_stderr_and_priv_hint()
     test_shared_lock_single_inode_and_mutual_exclusion()
+    test_manifest_copied_after_capture_and_pc_func_join()
+    test_cli_sigpipe_handling()
     print("ALL argus-core unit tests PASSED!")

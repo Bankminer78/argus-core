@@ -14,8 +14,9 @@ _SASS_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(.+?)\s*;(?:\s*/\*\s*0x([0-9a-fA-
 
 
 def parse_sass(path: str | Path) -> list[dict[str, Any]]:
-    """Parse `cuobjdump --dump-sass` output into (func, pc_offset, op, text, hex)."""
+    """Parse `cuobjdump --dump-sass` output into deduplicated (func, pc_offset, op, text, hex)."""
     rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
     cur_fn = "?"
     for line in Path(path).read_text(errors="replace").splitlines():
         s = line.strip()
@@ -25,6 +26,10 @@ def parse_sass(path: str | Path) -> list[dict[str, Any]]:
         m = _SASS_RE.search(s)
         if m:
             off = int(m.group(1), 16)
+            key = (cur_fn, off)
+            if key in seen:
+                continue
+            seen.add(key)
             txt = " ".join(m.group(2).split())
             toks = txt.split()
             op = toks[1] if (toks and toks[0].startswith("@")) else (toks[0] if toks else "")
@@ -174,16 +179,25 @@ class Run:
             [(r.get("kind",""), r.get("range",0), r.get("kernel",""), r.get("samples",0), r.get("wall_us",0.0)) for r in self.launches()],
         )
 
-        # pc
+        # pc (include func from pc_r*.csv or launches so joins key cleanly on (func, pc_offset))
         pc = self.pc()
         km = self.stall_keymap()
-        con.execute("CREATE TABLE pc(sm_id INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT)")
+        off_to_fn: dict[int, str] = {}
+        for cf in sorted(self.dir.glob(f"{self.tag}_pc_r*.csv")):
+            with cf.open(newline="") as f:
+                for row in csv.DictReader(f):
+                    fn = row.get("func", "")
+                    if fn and fn != "?":
+                        off_to_fn.setdefault(int(row["pc_offset"]), fn)
+        def_fn = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+        con.execute("CREATE TABLE pc(sm_id INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT)")
         if len(pc):
             con.executemany(
-                "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [(int(r["sm_id"]), int(r["unit"]), int(r["gpc"]), int(r["tpc"]), int(r["seq"]), int(r["pkt_idx"]),
                   int(r["pc"]), int(r["pc_offset"]), int(r["warp"]), int(r["smsp"]), int(r["stall_key"]),
-                  km.get(int(r["stall_key"]), f"k{int(r['stall_key'])}"), int(r["not_issued"])) for r in pc],
+                  km.get(int(r["stall_key"]), f"k{int(r['stall_key'])}"), int(r["not_issued"]),
+                  off_to_fn.get(int(r["pc_offset"]), def_fn)) for r in pc],
             )
 
         # samples

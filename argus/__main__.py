@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,8 @@ from .run import open as open_run
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     ap = argparse.ArgumentParser(prog="argus", description="Minimal raw GPU telemetry tools (Hopper + Blackwell)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -30,7 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--allow-replay", action="store_true", help="Allow P>1 replay in range mode")
     p_c.add_argument("--rm-cfg", default=None, help="Path to RM EXEC_REG_OPS program file")
     p_c.add_argument("--rm-regops", default=None, help='Inline RM writes: "0xOFF=0xVAL,..."')
-    p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (ops/tensors/symbols)")
+    p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (copied after capture)")
+    p_c.add_argument("--cubin", action="append", default=[], help="Extra .cubin/.fatbin/.so path for SASS dump (repeatable)")
     p_c.add_argument("--lock", default="/tmp/argus.lock", help="System-wide flock path (empty to disable)")
     p_c.add_argument("--retries", type=int, default=3, help="Auto-retry count on void 0-sample captures")
     p_c.add_argument("target", nargs=argparse.REMAINDER, help="Command after --")
@@ -63,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
             skip=args.skip, max_ranges=args.max_ranges, prof_gated=args.prof_gated,
             save_cdi=args.save_cdi, allow_replay=args.allow_replay,
             rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
-            lock_path=args.lock or None, retries=args.retries,
+            cubins=args.cubin or None, lock_path=args.lock or None, retries=args.retries,
         )
         print(json.dumps(open_run(out, tag=args.tag).meta(), indent=2))
         return 0
@@ -72,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             for m in list_metrics(mode=args.mode, filt=args.filter):
                 print(m)
+        except BrokenPipeError:
+            return 0
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1

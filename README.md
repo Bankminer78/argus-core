@@ -76,7 +76,10 @@ Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, na
 - **Per-unit `LOPDATA` XOR:** Bit-exact `sum(unit_values) == block_sum == CUPTI` verified on B200 across all 148 SMs (exact 160-slot GPC floorsweep mask `[18,20,12,20,18,20,20,20]`), 592 SMSPs, 148 L1TEX, 184 LTS L2 slices, and 64 DRAM subpartitions — both Range Profiler and PM Sampling.
 - **Simultaneous capture:** CUPTI PC Sampling (`PM_AREA_PC_SAMPLER`) + RM SM-PM `%pm0..%pm7` (`PM_AREA_SMPC` only, `mode=pc+rm`) run simultaneously on the exact same B200 launch with zero sample loss. CUPTI PC Sampling + CUPTI PM Sampling contend on PMA channel 0 inside `libcupti` and should be run as sibling single-pass captures.
 - **`%pm0..%pm7` scope:** Verified on B200 — `PM0..PM3` count the local SMSP; `PM4..PM7` count Bank B / SM.
-- **Cross-die L2 byte-exact reads:** Include `l1tex__m_xbar2l1tex_read_bytes.sum` for exact L2-to-L1 demand bytes without remote-die `lts__t_sectors` double-counting.
+- **L2 read metrics (pre- vs post-TMA multicast):**
+  - `lts__t_sectors_srcunit_tex_op_read.sum` (184 LTS slices on B200, `× 32 B`, included in default `P=1` `range` list) measures **pre-multicast L2 TEX/TMA slice reads** (excludes L2 writes/atomics and reflects true 4CTA/8CTA TMA multicast L2 read savings). In `pm` sampling mode, the default `P=1` list includes `lts__t_sectors_srcunit_tex.sum` (the PM-sampling-supported TEX/TMA LTS slice counter).
+  - `l1tex__m_xbar2l1tex_read_bytes.sum` (148 SMs on B200) measures **post-fanout L1TEX ingress** (byte-exact for unicast without remote-die double-counting, but counts each multicast destination SM).
+  - `lts__t_sectors.sum` includes reads, writes, and atomics.
 
 ---
 

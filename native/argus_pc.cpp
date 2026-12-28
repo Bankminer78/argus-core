@@ -164,8 +164,20 @@ static const char* kname(const CUpti_CallbackData* cb, CUfunction fn) {
 }
 
 static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id, const void* data) {
-    if (dom == CUPTI_CB_DOMAIN_RESOURCE && id == CUPTI_CBID_RESOURCE_CONTEXT_CREATED) {
-        if (!g_ctx) g_ok = pc_setup(((const CUpti_ResourceData*)data)->context);
+    if (dom == CUPTI_CB_DOMAIN_RESOURCE) {
+        auto* rd = (const CUpti_ResourceData*)data;
+        if (id == CUPTI_CBID_RESOURCE_CONTEXT_CREATED) {
+            if (!g_ctx) g_ok = pc_setup(rd->context);
+        } else if (id == CUPTI_CBID_RESOURCE_MODULE_LOADED && rd && rd->resourceDescriptor) {
+            auto* md = (const CUpti_ModuleResourceData*)rd->resourceDescriptor;
+            if (md->pCubin && md->cubinSize > 0) {
+                mkdir(g_dir.c_str(), 0755);
+                char cp[512];
+                snprintf(cp, sizeof cp, "%s/%s_mod%u.cubin", g_dir.c_str(), g_tag.c_str(), md->moduleId);
+                FILE* cf = fopen(cp, "wb");
+                if (cf) { fwrite(md->pCubin, 1, md->cubinSize, cf); fclose(cf); }
+            }
+        }
         return;
     }
     if (dom == CUPTI_CB_DOMAIN_RUNTIME_API) {
@@ -225,6 +237,7 @@ extern "C" int InitializeInjection(void) {
     CUpti_SubscriberHandle sub;
     if (cuptiSubscribe(&sub, (CUpti_CallbackFunc)on_cb, nullptr) != CUPTI_SUCCESS) return 0;
     cuptiEnableCallback(1, sub, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_CONTEXT_CREATED);
+    cuptiEnableCallback(1, sub, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_LOADED);
     for (CUpti_CallbackId c : {CUPTI_DRIVER_TRACE_CBID_cuProfilerStart, CUPTI_DRIVER_TRACE_CBID_cuProfilerStop,
                                CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
                                CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,

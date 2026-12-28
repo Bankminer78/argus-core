@@ -331,8 +331,8 @@ static bool setup_pm(CUcontext ctx) {
     }
 
     std::string def_m = is_range
-        ? "sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
-        : "sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum";
+        ? "sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
+        : "sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed,lts__t_sectors_srcunit_tex.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum";
     if (!build_config(is_range ? CUPTI_PROFILER_TYPE_RANGE_PROFILER : CUPTI_PROFILER_TYPE_PM_SAMPLING,
                       split_csv(env("ARGUS_METRICS", def_m.c_str())))) return false;
 
@@ -496,7 +496,21 @@ static const char* kname(const CUpti_CallbackData* cb, CUfunction fn) {
 
 static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id, const void* data) {
     if (g_cleaned.load()) return;
-    if (dom == CUPTI_CB_DOMAIN_RESOURCE && id == CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING) { pm_cleanup(); return; }
+    if (dom == CUPTI_CB_DOMAIN_RESOURCE) {
+        if (id == CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING) pm_cleanup();
+        else if (id == CUPTI_CBID_RESOURCE_MODULE_LOADED && data) {
+            auto* rd = (const CUpti_ResourceData*)data;
+            auto* md = rd->resourceDescriptor ? (const CUpti_ModuleResourceData*)rd->resourceDescriptor : nullptr;
+            if (md && md->pCubin && md->cubinSize > 0) {
+                mkdir(g_dir.c_str(), 0755);
+                char cp[512];
+                snprintf(cp, sizeof cp, "%s/%s_mod%u.cubin", g_dir.c_str(), g_tag.c_str(), md->moduleId);
+                FILE* cf = fopen(cp, "wb");
+                if (cf) { fwrite(md->pCubin, 1, md->cubinSize, cf); fclose(cf); }
+            }
+        }
+        return;
+    }
     if (dom == CUPTI_CB_DOMAIN_RUNTIME_API) {
         auto* cb = (const CUpti_CallbackData*)data;
         if (cb->callbackSite == CUPTI_API_ENTER) {
@@ -586,6 +600,7 @@ extern "C" int InitializeInjection(void) {
     CUpti_SubscriberHandle sub;
     if (cuptiSubscribe(&sub, (CUpti_CallbackFunc)on_cb, nullptr) != CUPTI_SUCCESS) return 0;
     cuptiEnableCallback(1, sub, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING);
+    cuptiEnableCallback(1, sub, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_MODULE_LOADED);
     for (CUpti_CallbackId c : {CUPTI_DRIVER_TRACE_CBID_cuProfilerStart, CUPTI_DRIVER_TRACE_CBID_cuProfilerStop,
                                CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy, CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2,
                                CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,

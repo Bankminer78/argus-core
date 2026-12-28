@@ -92,20 +92,51 @@ def build_env(mode: str, out: str | Path, *, tag: str = "cap",
     return env
 
 
-def _dump_sass_if_binary(cmd: list[str], out_dir: Path) -> None:
+def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
+                       cubins: list[str | Path] | None = None) -> None:
+    """Disassemble all runtime-loaded cubins, explicit --cubin files, and executable/.cubin/.fatbin/.so cmd tokens."""
     cuobj = shutil.which("cuobjdump")
     if not cuobj:
         for p in sorted(Path("/usr/local").glob("cuda*/bin/cuobjdump"), reverse=True):
             cuobj = str(p); break
     if not cuobj:
         return
+
+    candidates: list[Path] = []
+    # 1. Runtime-captured cubins from CUPTI MODULE_LOADED (covers cuModuleLoad, cuModuleLoadData, Triton, JIT)
+    candidates.extend(sorted(out_dir.glob(f"{tag}_mod*.cubin")))
+    # 2. Explicit --cubin paths
+    for c in (cubins or []):
+        p = Path(c)
+        if p.is_file():
+            candidates.append(p)
+    # 3. All cmd tokens that are executables or .cubin / .fatbin / .so files
     for tok in cmd:
         p = Path(tok)
-        if p.is_file() and os.access(p, os.X_OK):
-            r = subprocess.run([cuobj, "--dump-sass", str(p)], capture_output=True, text=True)
-            if r.returncode == 0 and "code for sm_" in r.stdout:
-                (out_dir / "sass.txt").write_text(r.stdout)
-                return
+        if p.is_file() and (os.access(p, os.X_OK) or p.suffix in (".cubin", ".fatbin", ".so")):
+            candidates.append(p)
+
+    import hashlib
+    seen: set[Path] = set()
+    seen_sha: set[str] = set()
+    chunks: list[str] = []
+    for p in candidates:
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        try:
+            digest = hashlib.sha256(rp.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if digest in seen_sha:
+            continue
+        seen_sha.add(digest)
+        r = subprocess.run([cuobj, "--dump-sass", str(rp)], capture_output=True, text=True)
+        if r.returncode == 0 and "code for sm_" in r.stdout:
+            chunks.append(r.stdout)
+    if chunks:
+        (out_dir / "sass.txt").write_text("\n".join(chunks))
 
 
 def _is_void_capture(out_dir: Path, tag: str, mode: str) -> bool:
@@ -145,14 +176,11 @@ def open_lock_fd(path_str: str) -> int:
 
 def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "cap",
             lock_path: str | None = "/tmp/argus.lock", retries: int = 3,
-            manifest: str | Path | None = None, dump_sass: bool = True, **kwargs) -> Path:
+            manifest: str | Path | None = None, cubins: list[str | Path] | None = None,
+            dump_sass: bool = True, **kwargs) -> Path:
     """Run `cmd` under Argus telemetry with built-in flock serialization and void-capture auto-retry."""
     out_dir = Path(out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    if manifest:
-        shutil.copy2(manifest, out_dir / "manifest.json")
-    if dump_sass:
-        _dump_sass_if_binary(cmd, out_dir)
 
     env = build_env(mode=mode, out=out_dir, tag=tag, **kwargs)
     lock_file = os.environ.get("ARGUS_LOCK", lock_path or "")
@@ -181,6 +209,20 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             last_rc = _run_once()
         if last_rc == 0 and not _is_void_capture(out_dir, tag, mode):
             break
+
+    # Copy manifest AFTER capture so runtime-emitted tensor pointers & ArgusOpMark timestamps are preserved.
+    if manifest:
+        mp = Path(manifest).resolve()
+        dst = (out_dir / "manifest.json").resolve()
+        if mp.exists():
+            if mp != dst:
+                shutil.copy2(mp, dst)
+        else:
+            import sys
+            print(f"[argus] warning: --manifest {manifest!r} not found after capture", file=sys.stderr)
+
+    if dump_sass:
+        _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins)
 
     meta = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
     (out_dir / "argus_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
