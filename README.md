@@ -77,3 +77,14 @@ Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, na
 - **Simultaneous capture:** CUPTI PC Sampling (`PM_AREA_PC_SAMPLER`) + RM SM-PM `%pm0..%pm7` (`PM_AREA_SMPC` only, `mode=pc+rm`) run simultaneously on the exact same B200 launch with zero sample loss. CUPTI PC Sampling + CUPTI PM Sampling contend on PMA channel 0 inside `libcupti` and should be run as sibling single-pass captures.
 - **`%pm0..%pm7` scope:** Verified on B200 — `PM0..PM3` count the local SMSP; `PM4..PM7` count Bank B / SM.
 - **Cross-die L2 byte-exact reads:** Include `l1tex__m_xbar2l1tex_read_bytes.sum` for exact L2-to-L1 demand bytes without remote-die `lts__t_sectors` double-counting.
+
+---
+
+## Filing Telemetry Wishes & Issues (For Agents)
+
+```bash
+gh issue create -R Bankminer78/argus-core -l telemetry-wish \
+  -t "Short title of missing signal or primitive" \
+  -b "GPU/CUDA, what observation was missing, workaround used, minimal interface idea"
+```
+
