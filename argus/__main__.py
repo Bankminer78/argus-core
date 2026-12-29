@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--rm-regops", default=None, help='Inline RM writes: "0xOFF=0xVAL,..."')
     p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (copied after capture)")
     p_c.add_argument("--op-marks", default=None, help="Optional ArgusOpMark binary/CSV dump (copied after capture)")
+    p_c.add_argument("--pc-roles", default=None, help="Optional PC-offset role intervals JSON (copied as pc_roles.json after capture)")
     p_c.add_argument("--cubin", action="append", default=[], help="Extra .cubin/.fatbin/.so path for SASS dump (repeatable)")
     p_c.add_argument("--lock", default="/tmp/argus.lock", help="System-wide flock path (empty to disable)")
     p_c.add_argument("--retries", type=int, default=3, help="Auto-retry count on void 0-sample captures")
@@ -55,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     p_s.add_argument("dir")
     p_s.add_argument("query")
     p_s.add_argument("--arch", default="auto")
+    p_s.add_argument("--pc-roles", default=None, help="Optional PC-offset role intervals JSON to apply before querying")
 
     args = ap.parse_args(argv)
     if args.cmd == "build":
@@ -73,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
                 save_cdi=args.save_cdi, allow_replay=args.allow_replay,
                 strict_metrics=args.strict_metrics, flush_l2=args.flush_l2,
                 rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
-                op_marks=args.op_marks, cubins=args.cubin or None,
+                op_marks=args.op_marks, pc_roles=args.pc_roles, cubins=args.cubin or None,
                 lock_path=args.lock or None, retries=args.retries,
             )
         except (RuntimeError, ValueError) as exc:
@@ -98,7 +100,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "sql":
-        print(json.dumps(open_run(args.dir, arch=args.arch).sql(args.query), indent=2))
+        r = open_run(args.dir, arch=args.arch)
+        if args.pc_roles:
+            r.set_pc_roles(args.pc_roles)
+        print(json.dumps(r.sql(args.query), indent=2))
         return 0
 
     return 0

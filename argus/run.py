@@ -14,7 +14,30 @@ from .pma import decode_pma, decode_pma_agg, raw_pma_packets
 from .lopdata import decode_units_bin, decode_lopdata_xor, stack_unit_series, UnitSeries
 
 _SASS_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(.+?)\s*;(?:\s*/\*\s*0x([0-9a-fA-F]+)\s*\*/)?")
+_SASS_HI_RE = re.compile(r"^\s*/\*\s*0x([0-9a-fA-F]{16})\s*\*/\s*$")
 _RANGE_NUM_RE = re.compile(r"_r(\d+)$")
+
+
+def decode_sass_ctrl(hi: int | str) -> dict[str, int]:
+    """Decode the upper 64-bit SASS control word (`sm_70`–`sm_120`, incl. Hopper `sm_90` & Blackwell `sm_100`).
+
+    Bit layout of `hi` (bits `[127:64]` of the 128-bit instruction):
+      - `ctl_stall`: `hi[44:41]` (`0..15`, fixed stall count `s0..s15`)
+      - `ctl_yield`: `1` when yield hint is set (`hi[45] == 0`), `0` when no-yield (`hi[45] == 1`)
+      - `ctl_wb`: write-barrier scoreboard `0..5` (`SB0..SB5`), or `-1` if none (`hi[48:46] == 7`)
+      - `ctl_rb`: read-barrier scoreboard `0..5` (`SB0..SB5`), or `-1` if none (`hi[51:49] == 7`)
+      - `ctl_wait_mask`: `hi[57:52]` (`0..63`, 6-bit wait mask for `SB0..SB5`)
+    """
+    val = int(hi, 16) if isinstance(hi, str) else int(hi)
+    wb = (val >> 46) & 0x7
+    rb = (val >> 49) & 0x7
+    return {
+        "ctl_stall": (val >> 41) & 0xF,
+        "ctl_yield": 0 if ((val >> 45) & 0x1) else 1,
+        "ctl_wb": wb if wb < 7 else -1,
+        "ctl_rb": rb if rb < 7 else -1,
+        "ctl_wait_mask": (val >> 52) & 0x3F,
+    }
 
 
 def _range_num(p: Path) -> int:
@@ -27,26 +50,45 @@ def _sorted_range_files(paths: list[Path]) -> list[Path]:
 
 
 def parse_sass_text(text: str) -> list[dict[str, Any]]:
-    """Parse `cuobjdump --dump-sass` text into deduplicated (func, pc_offset, op, text, hex)."""
+    """Parse `cuobjdump --dump-sass` text into deduplicated SASS rows with decoded 64-bit control words."""
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
     cur_fn = "?"
+    pending_row: dict[str, Any] | None = None
     for line in text.splitlines():
         s = line.strip()
         if s.startswith("Function :"):
             cur_fn = s.split(":", 1)[1].strip()
+            pending_row = None
             continue
+        if pending_row is not None:
+            mh = _SASS_HI_RE.match(s)
+            if mh:
+                hi_hex = mh.group(1)
+                pending_row["ctl_hex"] = hi_hex
+                pending_row.update(decode_sass_ctrl(hi_hex))
+                pending_row = None
+                continue
         m = _SASS_RE.search(s)
         if m:
             off = int(m.group(1), 16)
             key = (cur_fn, off)
             if key in seen:
+                pending_row = None
                 continue
             seen.add(key)
             txt = " ".join(m.group(2).split())
             toks = txt.split()
             op = toks[1] if (toks and toks[0].startswith("@")) else (toks[0] if toks else "")
-            rows.append({"func": cur_fn, "pc_offset": off, "op": op, "text": txt, "hex": m.group(3) or ""})
+            row: dict[str, Any] = {
+                "func": cur_fn, "pc_offset": off, "op": op, "text": txt, "hex": m.group(3) or "",
+                "ctl_hex": "", "ctl_stall": None, "ctl_yield": None,
+                "ctl_wb": None, "ctl_rb": None, "ctl_wait_mask": None,
+            }
+            rows.append(row)
+            pending_row = row
+        elif s:
+            pending_row = None
     return rows
 
 
@@ -416,31 +458,83 @@ class Run:
                 return vals[:, np.asarray(src, dtype=np.intp)] / 2.0
         return np.repeat(vals / 2.0, 2, axis=1)
 
-    def label_roles(self, roles: dict[str, tuple[Any, ...]] | list[dict[str, Any]]) -> "Run":
-        """Register PC-offset role intervals programmatically to populate `pc.role`, `pc_agg.role`, and `roles` table.
+    @staticmethod
+    def _is_scalar_pc(v: Any) -> bool:
+        return (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, str)
 
-        Accepts either:
-        - `dict[str, (pc_start, pc_end)]` (or 3-tuple `(pc_start, pc_end, func)`), e.g.:
-          `r.label_roles({'Role_D': (0x0250, 0x4600), 'Role_M': (0x4600, 0x5600), 'Role_L': (0x6400, 0x6c00)})`
-        - `list[dict]` matching manifest format: `[{"name": ..., "pc_start": ..., "pc_end": ...[, "func": ...]}]`
-        """
+    @classmethod
+    def _normalize_roles(cls, roles: Any) -> list[dict[str, Any]]:
+        """Normalize PC-role specs (file path, dict of single/multi intervals, or list of dicts) into role dicts."""
+        if isinstance(roles, (str, Path)):
+            roles = json.loads(Path(roles).read_text())
+
+        def _append_interval(out: list[dict[str, Any]], name: str, iv: Any, default_func: str = "") -> None:
+            if isinstance(iv, dict):
+                ps = iv.get("pc_start", iv.get("start"))
+                pe = iv.get("pc_end", iv.get("end"))
+                if ps is None or pe is None:
+                    raise ValueError(f"Role {name!r} dict must contain pc_start/pc_end (or start/end), got {iv!r}")
+                item: dict[str, Any] = {"name": name, "pc_start": ps, "pc_end": pe}
+                fn = iv.get("func", default_func)
+                if fn:
+                    item["func"] = str(fn)
+                out.append(item)
+            elif isinstance(iv, (tuple, list)) and len(iv) >= 2 and cls._is_scalar_pc(iv[0]) and cls._is_scalar_pc(iv[1]):
+                item = {"name": name, "pc_start": iv[0], "pc_end": iv[1]}
+                fn = iv[2] if len(iv) >= 3 and iv[2] else default_func
+                if fn:
+                    item["func"] = str(fn)
+                out.append(item)
+            else:
+                raise ValueError(f"Role {name!r} interval must be (pc_start, pc_end[, func]) or dict, got {iv!r}")
+
         norm: list[dict[str, Any]] = []
         if isinstance(roles, dict):
+            # Support wrapper JSONs like {"roles": ...} or {"regions": ...}
+            for wrap_k in ("roles", "regions"):
+                if wrap_k in roles and len(roles) <= 3:
+                    wv = roles[wrap_k]
+                    if isinstance(wv, dict) or (isinstance(wv, list) and not (len(wv) >= 2 and cls._is_scalar_pc(wv[0]) and cls._is_scalar_pc(wv[1]))):
+                        return cls._normalize_roles(wv)
             for name, bounds in roles.items():
-                if not isinstance(bounds, (tuple, list)) or len(bounds) < 2:
-                    raise ValueError(f"Role {name!r} bounds must be (pc_start, pc_end[, func]), got {bounds!r}")
-                item: dict[str, Any] = {"name": str(name), "pc_start": bounds[0], "pc_end": bounds[1]}
-                if len(bounds) >= 3 and bounds[2]:
-                    item["func"] = str(bounds[2])
-                norm.append(item)
+                nm = str(name)
+                if isinstance(bounds, dict):
+                    _append_interval(norm, nm, bounds)
+                elif isinstance(bounds, (tuple, list)):
+                    if len(bounds) >= 2 and cls._is_scalar_pc(bounds[0]) and cls._is_scalar_pc(bounds[1]):
+                        _append_interval(norm, nm, bounds)
+                    else:
+                        for iv in bounds:
+                            _append_interval(norm, nm, iv)
+                else:
+                    raise ValueError(f"Role {name!r} bounds must be (pc_start, pc_end[, func]) or list of intervals, got {bounds!r}")
         elif isinstance(roles, list):
             for item in roles:
-                if not isinstance(item, dict) or "pc_start" not in item or "pc_end" not in item:
-                    raise ValueError(f"Each role dict must contain 'pc_start' and 'pc_end', got {item!r}")
-                norm.append(dict(item))
+                if not isinstance(item, dict):
+                    raise ValueError(f"Each role entry must be a dict, got {item!r}")
+                nm = str(item.get("name", item.get("role", "")))
+                fn = str(item.get("func", ""))
+                ivs = item.get("ranges", item.get("intervals"))
+                if isinstance(ivs, list):
+                    for iv in ivs:
+                        _append_interval(norm, nm, iv, default_func=fn)
+                else:
+                    _append_interval(norm, nm, item, default_func=fn)
         else:
-            raise TypeError(f"roles must be dict or list[dict], got {type(roles).__name__}")
-        self._roles_override = norm
+            raise TypeError(f"roles must be dict, list[dict], or JSON path, got {type(roles).__name__}")
+        return norm
+
+    def set_pc_roles(self, roles: dict[str, Any] | list[dict[str, Any]] | str | Path) -> "Run":
+        """Register PC-offset role intervals to populate `pc.role`, `pc_agg.role`, and the `roles` SQL table.
+
+        Accepts:
+        - `dict[str, list[(pc_start, pc_end)]]`: multiple disjoint intervals per role, e.g.:
+          `r.set_pc_roles({'D': [(0x0250, 0x2140), (0x21d0, 0x4480)], 'M': [(0x4750, 0x6040)], 'L': [(0x6040, 0x7000)]})`
+        - `dict[str, (pc_start, pc_end[, func])]`: single interval per role
+        - `list[dict]`: `[{"name": ..., "pc_start": ..., "pc_end": ...[, "func": ...]}]`
+        - `str | Path`: path to a JSON file in any of the above formats (or wrapped in `{"roles": ...}` / `{"regions": ...}`)
+        """
+        self._roles_override = self._normalize_roles(roles)
         if self._db is not None:
             for tbl in ("pc", "pc_agg", "roles"):
                 if tbl in self._loaded_tables or tbl in self._schema_tables:
@@ -448,6 +542,10 @@ class Run:
                     self._loaded_tables.discard(tbl)
                     self._schema_tables.discard(tbl)
         return self
+
+    def label_roles(self, roles: dict[str, Any] | list[dict[str, Any]] | str | Path) -> "Run":
+        """Alias for `set_pc_roles(...)`."""
+        return self.set_pc_roles(roles)
 
     def sass(self) -> list[dict[str, Any]]:
         if self._sass_cache is not None:
@@ -978,8 +1076,19 @@ class Run:
     def _raw_roles(self) -> list[dict[str, Any]]:
         if self._roles_override is not None:
             return self._roles_override
-        raw = self.manifest().get("roles", [])
-        return raw if isinstance(raw, list) else []
+        rp = self.dir / "pc_roles.json"
+        if rp.exists():
+            try:
+                return self._normalize_roles(rp)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                pass
+        raw = self.manifest().get("roles")
+        if raw:
+            try:
+                return self._normalize_roles(raw)
+            except (ValueError, TypeError):
+                return raw if isinstance(raw, list) else []
+        return []
 
     def _role_ranges(self) -> list[tuple[str, int, int, str, bool]]:
         """Parse `label_roles(...)` or `manifest['roles']` PC ranges into (name, pc_start, pc_end, func, inclusive_end)."""
@@ -1170,10 +1279,17 @@ class Run:
                         ),
                     )
         elif name == "sass":
-            con.execute("CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT, "
+                "ctl_hex TEXT, ctl_stall INT, ctl_yield INT, ctl_wb INT, ctl_rb INT, ctl_wait_mask INT)"
+            )
             self._schema_tables.add("sass")
-            con.executemany("INSERT INTO sass VALUES (?,?,?,?,?)",
-                            [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"]) for r in self.sass()])
+            con.executemany(
+                "INSERT INTO sass VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"],
+                  r.get("ctl_hex", ""), r.get("ctl_stall"), r.get("ctl_yield"),
+                  r.get("ctl_wb"), r.get("ctl_rb"), r.get("ctl_wait_mask")) for r in self.sass()],
+            )
             con.execute("CREATE INDEX IF NOT EXISTS idx_sass_func_off ON sass(func, pc_offset)")
             con.execute("CREATE INDEX IF NOT EXISTS idx_sass_off ON sass(pc_offset)")
         elif name == "op_marks":
@@ -1289,7 +1405,7 @@ class Run:
         "pc_agg": ["sm_id", "slot", "die", "warp", "func", "pc_offset", "stall_key", "stall", "not_issued", "samples", "role"],
         "units_meta": ["counter_idx", "metric", "num_units", "max_recs", "scale", "exact", "dies", "unit_domain", "per_sm_divisor"],
         "units": ["seg", "range_idx", "t_start_ns", "t_end_ns", "counter_idx", "metric", "unit_idx", "slot", "die", "raw_val", "val"],
-        "sass": ["func", "pc_offset", "op", "text", "hex"],
+        "sass": ["func", "pc_offset", "op", "text", "hex", "ctl_hex", "ctl_stall", "ctl_yield", "ctl_wb", "ctl_rb", "ctl_wait_mask"],
         "op_marks": ["sm_id", "op_id", "t_ns", "pm0", "pm1", "pm2", "pm3"],
     }
 
@@ -1364,7 +1480,7 @@ class Run:
         "pc_agg": "CREATE TABLE IF NOT EXISTS pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT, role TEXT)",
         "units_meta": "CREATE TABLE IF NOT EXISTS units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, scale REAL, exact INT, dies INT, unit_domain TEXT, per_sm_divisor REAL)",
         "units": "CREATE TABLE IF NOT EXISTS units(seg INT, range_idx INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)",
-        "sass": "CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)",
+        "sass": "CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT, ctl_hex TEXT, ctl_stall INT, ctl_yield INT, ctl_wb INT, ctl_rb INT, ctl_wait_mask INT)",
         "op_marks": "CREATE TABLE IF NOT EXISTS op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)",
     }
 

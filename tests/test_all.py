@@ -1433,6 +1433,91 @@ def test_issue36_floors_sum_warm_l2_flush_env_and_manifest_chown():
         assert not any(fp == mf_user for fp, _, _ in chowned)
 
 
+def test_issue37_sass_ctrl_word_and_multi_interval_pc_roles():
+    """Issue #37: decode sm_90/sm_100 64-bit SASS control word + Run.set_pc_roles() multi-interval & --pc-roles."""
+    import sys
+    # Real sm_100a cuobjdump --dump-sass snippets verified on Blackwell B200:
+    sass_txt = (
+        "\tcode for sm_100a\n"
+        "\t\tFunction : kmin_universal\n"
+        "        /*0090*/                   LDG.E.128 R12, desc[UR6][R2.64] ;        /* 0x00000006020c7981 */\n"
+        "                                                                            /* 0x004562000c1e1d00 */\n"
+        "        /*0130*/                   STG.E.128 desc[UR6][R4.64], R12 ;        /* 0x0000000c04007986 */\n"
+        "                                                                            /* 0x0201e4000c101d06 */\n"
+        "        /*0140*/                   FADD R12, R12, 1 ;                       /* 0x3f8000000c0c7421 */\n"
+        "                                                                            /* 0x001fe20000000000 */\n"
+        "        /*0260*/                   IMAD R9, R9, UR4, R0 ;                   /* 0x0000000409097c24 */\n"
+        "                                                                            /* 0x002fca000f8e0200 */\n"
+        "        /*4800*/                   FFMA R9, R2, R5, 1 ;                     /* 0x3f80000002097423 */\n"
+        "                                                                            /* 0x000ff60000000005 */\n"
+        "        /*6100*/                   NOP;                                     /* 0x0000000000007918 */\n"
+        "                                                                            /* 0x000fc00000000000 */\n"
+    )
+    # Direct helper check
+    c_s11 = argus.decode_sass_ctrl("000ff60000000005")
+    assert c_s11 == {"ctl_stall": 11, "ctl_yield": 0, "ctl_wb": -1, "ctl_rb": -1, "ctl_wait_mask": 0}
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "i37"
+        p.mkdir()
+        (p / "sass.txt").write_text(sass_txt)
+        base = 0x7F0000100000
+        # 4 samples across disjoint D intervals (0x0260, 0x2200), M (0x4800), and L (0x6100)
+        pkts = (
+            _make_pma_pkt(1064, _enc_sm100(base + 0x0260, 8, 4, 1) + _enc_sm100(base + 0x2200, 8, 4, 1))
+            + _make_pma_pkt(1064, _enc_sm100(base + 0x4800, 8, 4, 1) + _enc_sm100(base + 0x6100, 8, 1, 0))
+        )
+        (p / "cap_pma.bin").write_bytes(pkts)
+        (p / "cap_pc_r0.csv").write_text(
+            "pc_offset,reason,samples,crc,func\n"
+            f"{0x0260},wait,1,1,kmin_universal\n"
+            f"{0x2200},wait,1,1,kmin_universal\n"
+            f"{0x4800},wait,1,1,kmin_universal\n"
+            f"{0x6100},selected,1,1,kmin_universal\n"
+        )
+        (p / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin_universal", "samples": 4}) + "\n")
+
+        r = argus.open(p, tag="cap")
+        srows = {row["pc_offset"]: row for row in r.sql("SELECT * FROM sass")}
+        assert srows[0x0090]["ctl_stall"] == 1 and srows[0x0090]["ctl_yield"] == 0
+        assert srows[0x0090]["ctl_wb"] == 5 and srows[0x0090]["ctl_rb"] == 2 and srows[0x0090]["ctl_wait_mask"] == 0x04
+        assert srows[0x0130]["ctl_stall"] == 2 and srows[0x0130]["ctl_wb"] == -1 and srows[0x0130]["ctl_rb"] == 0 and srows[0x0130]["ctl_wait_mask"] == 0x20
+        assert srows[0x0140]["ctl_stall"] == 1 and srows[0x0140]["ctl_wait_mask"] == 0x01
+        assert srows[0x0260]["ctl_stall"] == 5 and srows[0x0260]["ctl_yield"] == 1 and srows[0x0260]["ctl_wait_mask"] == 0x02
+        assert srows[0x4800]["ctl_stall"] == 11 and srows[0x4800]["ctl_yield"] == 0 and srows[0x4800]["ctl_wb"] == -1
+        assert srows[0x6100]["ctl_stall"] == 0 and srows[0x6100]["ctl_yield"] == 1 and srows[0x6100]["ctl_wait_mask"] == 0
+        assert "ctl_stall" in r.schema()["sass"] and "ctl_wait_mask" in r.schema()["sass"]
+
+        # Multi-interval set_pc_roles() + pc_agg JOIN sass query
+        r.set_pc_roles({
+            "D": [(0x0250, 0x2140), (0x21D0, 0x4480)],
+            "M": [(0x4750, 0x6040)],
+            "L": [(0x6040, 0x7000)],
+        })
+        by_role = r.sql("SELECT role, SUM(samples) n FROM pc_agg GROUP BY role ORDER BY role")
+        assert by_role == [{"role": "D", "n": 2}, {"role": "L", "n": 1}, {"role": "M", "n": 1}]
+        joined = r.sql(
+            "SELECT a.role, a.pc_offset, a.samples, s.ctl_stall, s.ctl_wait_mask, s.text "
+            "FROM pc_agg a JOIN sass s ON a.func=s.func AND a.pc_offset=s.pc_offset "
+            "WHERE a.role='M'"
+        )
+        assert len(joined) == 1 and joined[0]["ctl_stall"] == 11 and joined[0]["ctl_wait_mask"] == 0
+
+        # File-based pc_roles.json autoload + CLI `argus sql --pc-roles`
+        reg_json = Path(td) / "regions.json"
+        reg_json.write_text(json.dumps({
+            "regions": {"D": [["0x0250", "0x2140"], ["0x21d0", "0x4480"]], "M": [["0x4750", "0x6040"]], "L": [["0x6040", "0x7000"]]}
+        }))
+        (p / "pc_roles.json").write_text(reg_json.read_text())
+        r_auto = argus.open(p, tag="cap")
+        assert r_auto.sql("SELECT role, SUM(samples) n FROM pc_agg GROUP BY role ORDER BY role") == by_role
+
+        # CLI `argus capture --pc-roles` copies regions.json -> out/pc_roles.json
+        out_c = Path(td) / "cap_roles"
+        argus.capture([sys.executable, "-c", "pass"], out_c, mode="rm", lock_path=None, pc_roles=reg_json, dump_sass=False)
+        assert (out_c / "pc_roles.json").exists()
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1458,4 +1543,5 @@ if __name__ == "__main__":
     test_issues_33_34_multi_range_floors_and_lazy_pc_agg()
     test_issue35_multicast_l2_star_guard_and_nvhbi_peer_l2()
     test_issue36_floors_sum_warm_l2_flush_env_and_manifest_chown()
+    test_issue37_sass_ctrl_word_and_multi_interval_pc_roles()
     print("ALL argus-core unit tests PASSED!")

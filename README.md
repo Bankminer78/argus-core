@@ -68,11 +68,13 @@ el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) fl
 f = run.floors()                                         # 3-floor summary dict for last range (use floors("sum") for multi-launch Fwd+Bwd DAGs, floors("avg", skip=1) / floors("median") for steady-state, or floors(None) / floors_all())
 # Note: cmfu_slowest_sm uses active_cycles_max_sm (CUPTI-boundary-free end-to-end Cycle MFU), whereas cmfu_elapsed includes CUPTI AutoRange prologue/epilogue idle serialization clocks (cupti_boundary_idle_cycles).
 # Note: l2_warm_entry=True flags warm-L2 entry (dram_read_bytes < 0.5 * d_star_bytes); pass `--flush-l2` to `argus capture` (or call `argus.flush_l2()` before `cudaProfilerStart()`) to scrub L2 (>=2x L2, min 256 MiB) for cold DRAM floor captures.
-run.label_roles({"Role_D": (0x0250, 0x4600), "Role_M": (0x4600, 0x5600), "Role_L": (0x6400, 0x6c00)})  # programmatic PC-interval role labeling for pc.role / pc_agg.role
+run.set_pc_roles({"D": [(0x0250, 0x2140), (0x21d0, 0x4480)], "M": [(0x4750, 0x6040)], "L": [(0x6040, 0x7000)]})  # multi-interval PC-range role mapping (or `--pc-roles regions.json`)
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
 # Arbitrary SQL over lazy-loaded tables:
-#   sass(func, pc_offset, op, text, hex)
+#   sass(func, pc_offset, op, text, hex, ctl_hex, ctl_stall, ctl_yield, ctl_wb, ctl_rb, ctl_wait_mask)
+#     # sm_70..sm_120 64-bit control word: ctl_stall 0..15 (hi[44:41]), ctl_yield 1=yield/0=no-yield (hi[45]==0),
+#     # ctl_wb/ctl_rb 0..5=SB0..SB5 or -1=none (hi[48:46], hi[51:49]), ctl_wait_mask 0..63 (hi[57:52])
 #   pc_agg(sm_id, slot, die, warp, func, pc_offset, stall_key, stall, not_issued, samples, role)
 #   pc(sm_id, slot, die, unit, gpc, tpc, seq, pkt_idx, pc, pc_offset, warp, smsp, stall_key, stall, not_issued, func, role)
 #   samples(idx, range, t_start_ns, t_end_ns, <metric_cols...>)

@@ -515,6 +515,7 @@ def open_lock_fd(path_str: str) -> int:
 def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "cap",
             lock_path: str | None = "/tmp/argus.lock", retries: int = 3,
             manifest: str | Path | None = None, op_marks: str | Path | None = None,
+            pc_roles: str | Path | None = None,
             cubins: list[str | Path] | None = None,
             dump_sass: bool = True, **kwargs) -> Path:
     """Run `cmd` under Argus telemetry with built-in flock serialization and void-capture auto-retry."""
@@ -582,6 +583,17 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
         else:
             import sys
             print(f"[argus] warning: --op-marks {op_marks!r} not found after capture", file=sys.stderr)
+
+    if pc_roles:
+        prp = Path(pc_roles).resolve()
+        pr_dst = (out_dir / "pc_roles.json").resolve()
+        if prp.exists():
+            extra_chown_files.append(prp)
+            if prp != pr_dst:
+                shutil.copy2(prp, pr_dst)
+        else:
+            import sys
+            print(f"[argus] warning: --pc-roles {pc_roles!r} not found after capture", file=sys.stderr)
 
     kernel_filter = str(kwargs.get("kernel", "") or "")
     if dump_sass:
