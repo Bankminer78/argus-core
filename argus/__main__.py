@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--prof-gated", action="store_true")
     p_c.add_argument("--save-cdi", action="store_true", help="Also retain raw LOPDATA cdi_init/post files")
     p_c.add_argument("--allow-replay", action="store_true", help="Allow P>1 replay in range mode")
+    p_c.add_argument("--strict-metrics", action="store_true", help="Fail-fast if any requested metric cannot fit in P=1")
     p_c.add_argument("--rm-cfg", default=None, help="Path to RM EXEC_REG_OPS program file")
     p_c.add_argument("--rm-regops", default=None, help='Inline RM writes: "0xOFF=0xVAL,..."')
     p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (copied after capture)")
@@ -62,15 +63,20 @@ def main(argv: list[str] | None = None) -> int:
         cmd = args.target[1:] if (args.target and args.target[0] == "--") else args.target
         if not cmd:
             ap.error("Provide target command after --")
-        out = capture(
-            cmd, args.out, mode=args.mode, tag=args.tag, metrics=args.metrics,
-            interval_ns=args.interval_ns, period=args.period, kernel=args.kernel,
-            skip=args.skip, max_ranges=args.max_ranges, prof_gated=args.prof_gated,
-            save_cdi=args.save_cdi, allow_replay=args.allow_replay,
-            rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
-            op_marks=args.op_marks, cubins=args.cubin or None,
-            lock_path=args.lock or None, retries=args.retries,
-        )
+        try:
+            out = capture(
+                cmd, args.out, mode=args.mode, tag=args.tag, metrics=args.metrics,
+                interval_ns=args.interval_ns, period=args.period, kernel=args.kernel,
+                skip=args.skip, max_ranges=args.max_ranges, prof_gated=args.prof_gated,
+                save_cdi=args.save_cdi, allow_replay=args.allow_replay,
+                strict_metrics=args.strict_metrics,
+                rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
+                op_marks=args.op_marks, cubins=args.cubin or None,
+                lock_path=args.lock or None, retries=args.retries,
+            )
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         print(json.dumps(open_run(out, tag=args.tag).meta(), indent=2, allow_nan=False))
         return 0
 

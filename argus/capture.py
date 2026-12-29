@@ -27,6 +27,7 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
               period: int | None = None, kernel: str | None = None, skip: int | None = None,
               max_ranges: int | None = None, prof_gated: bool | None = None,
               save_cdi: bool | None = None, allow_replay: bool | None = None,
+              strict_metrics: bool | None = None,
               rm_cfg: str | None = None, rm_regops: str | None = None,
               reg_ovr: str | None = None, reg_add: str | None = None,
               base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -59,6 +60,7 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
     _set_or_default("ARGUS_PROF_GATED", ("1" if prof_gated else "0") if prof_gated is not None else None, "0")
     _set_or_default("ARGUS_SAVE_CDI", ("1" if save_cdi else "0") if save_cdi is not None else None, "0")
     _set_or_default("ARGUS_ALLOW_REPLAY", ("1" if allow_replay else "0") if allow_replay is not None else None, "0")
+    _set_or_default("ARGUS_STRICT_METRICS", ("1" if strict_metrics else "0") if strict_metrics is not None else None, "0")
     if kernel:
         env["ARGUS_KERNEL"] = kernel
     if metrics:
@@ -345,7 +347,7 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
     def _run_once() -> int:
         # Clear stale capture outputs & multi-process sequence counter before each attempt
         for pat in (
-            f"{tag}_launches.jsonl", f".{tag}_seq", f"{tag}_pma.bin", f"{tag}_ioctl.log",
+            f"{tag}_launches.jsonl", f".{tag}_seq", f"{tag}_metrics.json", f"{tag}_pma.bin", f"{tag}_ioctl.log",
             f"{tag}_range_r*.csv", f"{tag}_pm_r*.csv", f"{tag}_units_r*.bin", f"{tag}_pc_r*.csv",
         ):
             for fp in out_dir.glob(pat):
@@ -370,6 +372,8 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
                 os.close(lk_fd)
         else:
             last_rc = _run_once()
+        if last_rc == 121:
+            break  # strict-metrics abort: do not retry
         if last_rc == 0 and not _is_void_capture(out_dir, tag, mode):
             break
 
@@ -401,11 +405,32 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
     meta: dict[str, object] = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
     if kernel_filter:
         meta["kernel"] = kernel_filter
+    mstat_p = out_dir / f"{tag}_metrics.json"
+    dropped: list[dict[str, str]] = []
+    if mstat_p.exists():
+        try:
+            mstat = json.loads(mstat_p.read_text())
+            for k in ("requested_metrics", "scheduled_metrics", "dropped_metrics"):
+                if k in mstat:
+                    meta[k] = mstat[k]
+            dropped = list(mstat.get("dropped_metrics") or [])
+        except json.JSONDecodeError:
+            pass
     (out_dir / "argus_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     # When invoked via sudo, hand ownership of out_dir, all files inside it, and any newly created
     # parent directories back to the non-root caller so unprivileged cleanup/analysis works cleanly.
     chown_to_caller(out_dir, extra_dirs=missing_ancestors, existing_parent=existing_parent)
+
+    strict = bool(kwargs.get("strict_metrics")) or os.environ.get("ARGUS_STRICT_METRICS") == "1"
+    if dropped:
+        desc = ", ".join(f"{d.get('metric', '?')} ({d.get('reason', 'dropped')})" for d in dropped)
+        if strict or last_rc == 121:
+            raise RuntimeError(f"argus capture aborted (--strict-metrics): {len(dropped)} metric(s) dropped in P=1: {desc}")
+        import sys
+        print(f"[argus] WARNING: {len(dropped)} requested metric(s) dropped in P=1: {desc}", file=sys.stderr)
+    elif strict and last_rc == 121:
+        raise RuntimeError("argus capture aborted (--strict-metrics): requested metrics exceeded P=1 pass budget")
 
     return out_dir
 

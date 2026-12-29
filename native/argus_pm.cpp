@@ -285,7 +285,7 @@ static std::string g_dir, g_tag, g_mode, g_kernel, g_chip, g_cur_kname;
 static int g_skip = 0, g_max = 256, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
 static bool g_warned_max = false;
 static bool g_gated = false, g_active = true, g_ready = false, g_tried = false, g_in_range = false;
-static bool g_save_cdi = false, g_allow_replay = false;
+static bool g_save_cdi = false, g_allow_replay = false, g_strict_metrics = false;
 static uint64_t g_interval_ns = 100;
 static size_t g_hwbuf = 256ull << 20, g_chunk = 16384, g_cdi_max_samples = 0;
 static std::atomic<bool> g_cleaned{false};
@@ -294,7 +294,8 @@ static CUpti_Profiler_Host_Object* g_host = nullptr;
 static CUpti_PmSampling_Object* g_pm = nullptr;
 static CUpti_RangeProfiler_Object* g_rp = nullptr;
 static std::vector<uint8_t> g_avail, g_cfg, g_cdi, g_cdi_init;
-static std::vector<std::string> g_metrics;
+static std::vector<std::string> g_metrics, g_requested_metrics;
+static std::vector<std::pair<std::string, std::string>> g_dropped_metrics;
 static std::vector<const char*> g_mptrs;
 static FILE* g_launchf = nullptr;
 static std::chrono::steady_clock::time_point g_t0;
@@ -307,18 +308,57 @@ static void pm_cleanup() {
     if (g_launchf) { fclose(g_launchf); g_launchf = nullptr; }
 }
 
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static void write_metrics_status() {
+    char mp[512];
+    snprintf(mp, sizeof mp, "%s/%s_metrics.json", g_dir.c_str(), g_tag.c_str());
+    FILE* f = fopen(mp, "w");
+    if (!f) return;
+    fprintf(f, "{\"requested_metrics\":[");
+    for (size_t i = 0; i < g_requested_metrics.size(); ++i)
+        fprintf(f, "%s\"%s\"", i ? "," : "", json_escape(g_requested_metrics[i]).c_str());
+    fprintf(f, "],\"scheduled_metrics\":[");
+    for (size_t i = 0; i < g_metrics.size(); ++i)
+        fprintf(f, "%s\"%s\"", i ? "," : "", json_escape(g_metrics[i]).c_str());
+    fprintf(f, "],\"dropped_metrics\":[");
+    for (size_t i = 0; i < g_dropped_metrics.size(); ++i)
+        fprintf(f, "%s{\"metric\":\"%s\",\"reason\":\"%s\"}", i ? "," : "",
+                json_escape(g_dropped_metrics[i].first).c_str(),
+                json_escape(g_dropped_metrics[i].second).c_str());
+    fprintf(f, "]}\n");
+    fclose(f);
+}
+
 static bool build_config(CUpti_ProfilerType ptype, const std::vector<std::string>& want) {
+    g_requested_metrics = want;
+    g_dropped_metrics.clear();
     std::vector<std::string> kept;
     for (const auto& m : want) {
         auto trial = kept; trial.push_back(m);
         std::vector<const char*> ptrs; for (auto& s : trial) ptrs.push_back(s.c_str());
         CUpti_Profiler_Host_Initialize_Params hi = {CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
         hi.profilerType = ptype; hi.pChipName = g_chip.c_str(); hi.pCounterAvailabilityImage = g_avail.data();
-        if (cuptiProfilerHostInitialize(&hi) != CUPTI_SUCCESS) continue;
+        if (cuptiProfilerHostInitialize(&hi) != CUPTI_SUCCESS) {
+            g_dropped_metrics.push_back({m, "host_init_failed"});
+            continue;
+        }
         auto* h = hi.pHostObject;
         CUpti_Profiler_Host_ConfigAddMetrics_Params am = {CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
         am.pHostObject = h; am.ppMetricNames = ptrs.data(); am.numMetrics = ptrs.size();
         bool ok = false;
+        std::string drop_reason;
         if (cuptiProfilerHostConfigAddMetrics(&am) == CUPTI_SUCCESS) {
             CUpti_Profiler_Host_GetConfigImageSize_Params gs = {CUpti_Profiler_Host_GetConfigImageSize_Params_STRUCT_SIZE};
             gs.pHostObject = h;
@@ -334,17 +374,46 @@ static bool build_config(CUpti_ProfilerType ptype, const std::vector<std::string
                         if (g_host) { CUpti_Profiler_Host_Deinitialize_Params d = {CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE}; d.pHostObject = g_host; cuptiProfilerHostDeinitialize(&d); }
                         g_host = h; g_cfg = std::move(cfg); kept = std::move(trial);
                     } else {
+                        char rbuf[64];
+                        snprintf(rbuf, sizeof rbuf, "passes=%zu>1", (size_t)np.numOfPasses);
+                        drop_reason = rbuf;
                         fprintf(stderr, "[argus-pm] skip %s (passes=%zu > 1)\n", m.c_str(), (size_t)np.numOfPasses);
                     }
+                } else {
+                    drop_reason = "config_image_failed";
                 }
+            } else {
+                drop_reason = "config_size_failed";
             }
         } else {
+            drop_reason = "unsupported";
             fprintf(stderr, "[argus-pm] skip unsupported metric %s\n", m.c_str());
         }
-        if (!ok) { CUpti_Profiler_Host_Deinitialize_Params d = {CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE}; d.pHostObject = h; cuptiProfilerHostDeinitialize(&d); }
+        if (!ok) {
+            g_dropped_metrics.push_back({m, drop_reason.empty() ? "unscheduled" : drop_reason});
+            CUpti_Profiler_Host_Deinitialize_Params d = {CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+            d.pHostObject = h; cuptiProfilerHostDeinitialize(&d);
+        }
     }
     g_metrics = kept;
     g_mptrs.clear(); for (auto& s : g_metrics) g_mptrs.push_back(s.c_str());
+    write_metrics_status();
+    if (!g_dropped_metrics.empty()) {
+        std::string summary;
+        for (size_t i = 0; i < g_dropped_metrics.size(); ++i) {
+            if (i) summary += ", ";
+            summary += g_dropped_metrics[i].first + " (" + g_dropped_metrics[i].second + ")";
+        }
+        if (g_strict_metrics) {
+            fprintf(stderr, "[argus-pm] ERROR: strict metrics enabled (ARGUS_STRICT_METRICS=1); %zu requested metric(s) could not fit in P=1: %s\n",
+                    g_dropped_metrics.size(), summary.c_str());
+            fflush(stderr);
+            pm_cleanup();
+            _exit(121);
+        }
+        fprintf(stderr, "[argus-pm] WARNING: %zu requested metric(s) dropped in P=1: %s\n",
+                g_dropped_metrics.size(), summary.c_str());
+    }
     return !g_metrics.empty() && g_host != nullptr;
 }
 
@@ -725,6 +794,7 @@ extern "C" int InitializeInjection(void) {
     g_active = !g_gated;
     g_save_cdi = atoi(env("ARGUS_SAVE_CDI", "0").c_str()) != 0;
     g_allow_replay = atoi(env("ARGUS_ALLOW_REPLAY", "0").c_str()) != 0;
+    g_strict_metrics = atoi(env("ARGUS_STRICT_METRICS", "0").c_str()) != 0;
     g_interval_ns = (uint64_t)atoll(env("ARGUS_INTERVAL_NS", "100").c_str());
     g_hwbuf = (size_t)atoll(env("ARGUS_HWBUF_MB", "256").c_str()) << 20;
     const char* chunk_env = getenv("ARGUS_CHUNK");

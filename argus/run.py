@@ -313,8 +313,36 @@ class Run:
         if metric is not None:
             if series is None:
                 raise KeyError(f"No units data available in {self.dir} for metric {metric!r}")
-            return series[metric]
+            try:
+                return series[metric]
+            except KeyError as exc:
+                for d in self.dropped_metrics():
+                    dm = d.get("metric", "")
+                    if dm == metric or metric in dm:
+                        raise KeyError(
+                            f"Counter {metric!r} was requested but dropped during capture "
+                            f"({d.get('reason', 'unscheduled')}); pass --allow-replay or split into separate P=1 captures"
+                        ) from exc
+                raise
         return series
+
+    def _metrics_status(self) -> dict[str, Any]:
+        mp = self.dir / f"{self.tag}_metrics.json"
+        if mp.exists():
+            try:
+                return json.loads(mp.read_text())
+            except (OSError, json.JSONDecodeError):
+                pass
+        return {
+            k: self._meta[k]
+            for k in ("requested_metrics", "scheduled_metrics", "dropped_metrics")
+            if k in self._meta
+        }
+
+    def dropped_metrics(self) -> list[dict[str, str]]:
+        """Return metrics requested for capture that could not be scheduled (e.g. exceeded P=1 mux)."""
+        raw = self._metrics_status().get("dropped_metrics", [])
+        return list(raw) if isinstance(raw, list) else []
 
     def per_sm(self, metric: str, range_idx: int | None = None, *, launch: int | None = None) -> np.ndarray:
         """Return a canonical `(T, N_sm)` float64 per-SM array (e.g. `(T, 148)` on B200) for any SM-hierarchy metric.
@@ -450,6 +478,7 @@ class Run:
     def meta(self) -> dict[str, Any]:
         u = self.units()
         s = self.samples()
+        mstat = self._metrics_status()
         return {
             "dir": str(self.dir),
             "tag": self.tag,
@@ -460,6 +489,9 @@ class Run:
             "topology": {k: v for k, v in self.topology().items() if not k.startswith("unit_to_")},
             "sample_rows": int(len(next(iter(s.values()), []))) if s else 0,
             "sample_metrics": [k for k in s.keys() if k not in ("idx", "range", "t_start_ns", "t_end_ns")],
+            "requested_metrics": list(mstat.get("requested_metrics", [])),
+            "scheduled_metrics": list(mstat.get("scheduled_metrics", [])),
+            "dropped_metrics": list(mstat.get("dropped_metrics", [])),
             "unit_counters": [
                 {"metric": c.metric, "num_units": c.num_units, "max_recs": c.max_recs,
                  "segments": int(c.raw_values.shape[0]),

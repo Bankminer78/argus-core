@@ -955,6 +955,66 @@ def test_issues_29_30_label_roles_and_per_sm():
             assert "dram" in str(exc)
 
 
+def test_issue31_dropped_metrics_surfacing_and_strict_mode():
+    """Issue #31: surface dropped_metrics in info()/dropped_metrics()/KeyError + --strict-metrics fail-fast."""
+    from argus.capture import capture, build_env
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "cap_drop"
+        p.mkdir()
+        (p / "cap_metrics.json").write_text(json.dumps({
+            "requested_metrics": [
+                "l1tex__m_xbar2l1tex_read_bytes.sum",
+                "l1tex__m_l1tex2xbar_write_bytes.sum",
+            ],
+            "scheduled_metrics": ["l1tex__m_xbar2l1tex_read_bytes.sum"],
+            "dropped_metrics": [
+                {"metric": "l1tex__m_l1tex2xbar_write_bytes.sum", "reason": "passes=3>1"}
+            ],
+        }))
+        # Write 1 unit counter so units() exists
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, 1))
+        m0 = b"l1tex__m_xbar2l1tex_read_bytes.sum"
+        buf += struct.pack("<QHHHHd", 1, 2, 2, 2, len(m0), 32.0) + m0 + struct.pack("<2H", 0, 1)
+        buf += struct.pack("<qq", 10, 20) + struct.pack("<QQ", 2, 10) + struct.pack("<2Q", 4, 6)
+        (p / "cap_units_r0.bin").write_bytes(bytes(buf))
+
+        r = argus.open(p, tag="cap")
+        dm = r.dropped_metrics()
+        assert dm == [{"metric": "l1tex__m_l1tex2xbar_write_bytes.sum", "reason": "passes=3>1"}]
+        info = r.info()
+        assert info["dropped_metrics"] == dm
+        assert info["requested_metrics"] == [
+            "l1tex__m_xbar2l1tex_read_bytes.sum",
+            "l1tex__m_l1tex2xbar_write_bytes.sum",
+        ]
+        # KeyError on dropped metric surfaces the exact drop reason!
+        try:
+            r.units("l1tex__m_l1tex2xbar_write_bytes.sum")
+            assert False, "Expected KeyError"
+        except KeyError as exc:
+            assert "passes=3>1" in str(exc) and "dropped" in str(exc)
+
+        # build_env sets ARGUS_STRICT_METRICS=1 when strict_metrics=True
+        e = build_env("range", p, strict_metrics=True, base_env={})
+        assert e["ARGUS_STRICT_METRICS"] == "1"
+
+        # capture(..., strict_metrics=True) fails fast with RuntimeError when metrics are dropped
+        import sys
+        out2 = Path(td) / "cap_strict"
+        script = (
+            "import json, os; from pathlib import Path; "
+            "p = Path(os.environ['ARGUS_OUT']); "
+            "(p / 'cap_metrics.json').write_text(json.dumps({'requested_metrics':['a','b'],'scheduled_metrics':['a'],'dropped_metrics':[{'metric':'b','reason':'passes=2>1'}]})); "
+            "raise SystemExit(121)"
+        )
+        try:
+            capture([sys.executable, "-c", script], out2, mode="range", lock_path=None, dump_sass=False, strict_metrics=True)
+            assert False, "Expected RuntimeError for strict_metrics"
+        except RuntimeError as exc:
+            assert "passes=2>1" in str(exc) and "strict-metrics" in str(exc)
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -975,4 +1035,5 @@ if __name__ == "__main__":
     test_issues_25_27_pc_base_prologue_and_schema_and_unit_array()
     test_issue28_truncated_elf_st_size_cupti_prefix()
     test_issues_29_30_label_roles_and_per_sm()
+    test_issue31_dropped_metrics_surfacing_and_strict_mode()
     print("ALL argus-core unit tests PASSED!")

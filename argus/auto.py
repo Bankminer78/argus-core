@@ -42,6 +42,15 @@ def _auto_teardown() -> None:
         meta: dict[str, object] = {"mode": os.environ.get("ARGUS_MODE", ""), "tag": tag, "auto": True}
         if kernel:
             meta["kernel"] = kernel
+        mstat_p = out_dir / f"{tag}_metrics.json"
+        if mstat_p.exists():
+            try:
+                mstat = json.loads(mstat_p.read_text())
+                for k in ("requested_metrics", "scheduled_metrics", "dropped_metrics"):
+                    if k in mstat:
+                        meta[k] = mstat[k]
+            except (OSError, json.JSONDecodeError):
+                pass
         try:
             meta_path.write_text(json.dumps(meta, indent=2) + "\n")
         except OSError:
