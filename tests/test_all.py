@@ -1314,6 +1314,125 @@ def test_issue35_multicast_l2_star_guard_and_nvhbi_peer_l2():
         assert abs(f2["xbar_read_ratio"] - (128000.0 / 96000.0)) < 1e-9
 
 
+def test_issue36_floors_sum_warm_l2_flush_env_and_manifest_chown():
+    """Issue #36: Run.floors('sum'), l2_warm_entry, --flush-l2 env wiring, and --manifest SUDO_UID chown."""
+    import os
+    from unittest import mock
+    from argus.capture import build_env, chown_to_caller
+
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "fwd_bwd"
+        p.mkdir()
+        # Range 0 (Fwd): 2 SMs (8 SMSPs), tc_sm_sum=1800, active=[1000, 1000] -> cmfu_active=0.90, cmfu_slowest=0.90
+        # dram_read=10 MB (327680 * 32), xbar_read=30 MB, l2_read=28 MB
+        _write_u1(p / "cap_units_r0.bin", 1000, 2000, [
+            ("sm__cycles_elapsed.sum", 1, 1, 2.0, [0], [1100]),           # per-SM elapsed=1100, sum=2200
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),   # sum=2000, max=1000
+            ("sm__pipe_tensor_cycles_active.sum", 8, 8, 1.0, list(range(8)), [900] * 8),  # sm_sum=1800
+            ("dram__bytes_read.sum", 2, 2, 32.0, [0, 1], [160000, 160000]),               # 10,240,000 B
+            ("dram__bytes_write.sum", 2, 2, 32.0, [0, 1], [50000, 50000]),                # 3,200,000 B
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [500000, 500000]), # 32,000,000 B
+            ("lts__t_sectors_srcunit_tex_op_read.sum", 2, 2, 1.0, [0, 1], [450000, 450000]),  # 28,800,000 B
+        ])
+        # Range 1 (Bwd): 2 SMs (8 SMSPs), tc_sm_sum=5400, active=[3000, 3000] -> cmfu_active=0.90, cmfu_slowest=0.90
+        # dram_read=20 MB, xbar_read=60 MB, l2_read=56 MB
+        _write_u1(p / "cap_units_r1.bin", 3000, 6000, [
+            ("sm__cycles_elapsed.sum", 1, 1, 2.0, [0], [3200]),           # per-SM elapsed=3200, sum=6400
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [3000, 3000]),   # sum=6000, max=3000
+            ("sm__pipe_tensor_cycles_active.sum", 8, 8, 1.0, list(range(8)), [2700] * 8), # sm_sum=5400
+            ("dram__bytes_read.sum", 2, 2, 32.0, [0, 1], [320000, 320000]),               # 20,480,000 B
+            ("dram__bytes_write.sum", 2, 2, 32.0, [0, 1], [100000, 100000]),              # 6,400,000 B
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [1000000, 1000000]),  # 64,000,000 B
+            ("lts__t_sectors_srcunit_tex_op_read.sum", 2, 2, 1.0, [0, 1], [900000, 900000]), # 57,600,000 B
+        ])
+        (p / "cap_launches.jsonl").write_text(
+            json.dumps({"kind": "range", "range": 0, "kernel": "fwd_kmin", "samples": 1, "wall_us": 100.0}) + "\n"
+            + json.dumps({"kind": "range", "range": 1, "kernel": "bwd_kmin", "samples": 1, "wall_us": 300.0}) + "\n"
+        )
+        # Combined Fwd+Bwd step manifest: D* = 30,720,000 B (exact 1.0x for sum, 0.333x for range 0 alone!)
+        (p / "manifest.json").write_text(json.dumps({
+            "floors": {"d_star_bytes": 30720000, "l2_star_bytes": 86400000, "mc_mode": 1}
+        }))
+        r = argus.open(p, tag="cap")
+
+        # Range 0 alone has dram_read (10.24M) < 0.5 * step D* (30.72M) -> l2_warm_entry=True
+        f0 = r.floors(0)
+        assert f0["l2_warm_entry"] is True
+
+        # Combined Fwd+Bwd step via floors('sum') hits exact 1.000x D* and 1.000x L2*, l2_warm_entry=False
+        fs = r.floors("sum")
+        assert fs["agg"] == "sum" and fs["num_ranges"] == 2 and fs["range_indices"] == [0, 1]
+        assert fs["kernel"] == ["fwd_kmin", "bwd_kmin"]
+        assert abs(fs["wall_us"] - 400.0) < 1e-9
+        assert abs(fs["dram_read_bytes"] - 30720000.0) < 1e-6
+        assert abs(fs["dram_write_bytes"] - 9600000.0) < 1e-6
+        assert abs(fs["xbar_read_bytes"] - 96000000.0) < 1e-6
+        assert abs(fs["l2_read_bytes"] - 86400000.0) < 1e-6
+        assert abs(fs["tc_cycles_sm_sum"] - 7200.0) < 1e-6
+        assert abs(fs["active_cycles_sm_sum"] - 8000.0) < 1e-6
+        assert abs(fs["active_cycles_max_sm"] - 4000.0) < 1e-6
+        assert abs(fs["cmfu_active"] - 0.90) < 1e-9
+        assert abs(fs["cmfu_slowest_sm"] - 0.90) < 1e-9
+        assert abs(fs["cmfu_slowest_active_sm"] - 0.90) < 1e-9
+        assert abs(fs["d_star_ratio"] - 1.0) < 1e-9
+        assert abs(fs["l2_star_ratio"] - 1.0) < 1e-9
+        assert fs["l2_star_metric"] == "lts__t_sectors_srcunit_tex_op_read.sum"
+        assert fs["l2_warm_entry"] is False
+
+        # Test skip=1 with sum
+        fs1 = r.floors("sum", skip=1)
+        assert fs1["num_ranges"] == 1 and fs1["range_indices"] == [1]
+        assert abs(fs1["wall_us"] - 300.0) < 1e-9
+
+        # Test build_env flush_l2 wiring
+        e_on = build_env("range", p, flush_l2=True, base_env={})
+        assert e_on["ARGUS_FLUSH_L2"] == "1"
+        e_each = build_env("range", p, flush_l2="each", base_env={})
+        assert e_each["ARGUS_FLUSH_L2"] == "each"
+        e_mb = build_env("range", p, flush_l2=512, base_env={})
+        assert e_mb["ARGUS_FLUSH_L2"] == "512"
+        e_def = build_env("range", p, base_env={})
+        assert e_def["ARGUS_FLUSH_L2"] == "0"
+
+        # Test chown_to_caller extra_files: only root-owned manifest gets chowned under sudo
+        mf_root = Path(td) / "root.manifest.json"
+        mf_user = Path(td) / "user.manifest.json"
+        mf_root.write_text("{}")
+        mf_user.write_text("{}")
+        chowned: list[tuple[Path, int, int]] = []
+        fake_root_st = mock.Mock(st_uid=0, st_gid=0)
+        fake_user_st = mock.Mock(st_uid=1001, st_gid=1001)
+        orig_lstat = Path.lstat
+
+        def _fake_lstat(self_p: Path):
+            if self_p == mf_root:
+                return fake_root_st
+            if self_p == mf_user:
+                return fake_user_st
+            return orig_lstat(self_p)
+
+        with mock.patch("os.geteuid", return_value=0), \
+             mock.patch.dict(os.environ, {"SUDO_UID": "1001", "SUDO_GID": "1001"}), \
+             mock.patch.object(Path, "lstat", _fake_lstat), \
+             mock.patch("os.lchown", side_effect=lambda fp, u, g: chowned.append((Path(fp), u, g))):
+            chown_to_caller(p, extra_files=[mf_root, mf_user])
+        assert (mf_root, 1001, 1001) in chowned
+        assert not any(fp == mf_user for fp, _, _ in chowned)
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1338,4 +1457,5 @@ if __name__ == "__main__":
     test_issue32_l2_presets_and_run_floors()
     test_issues_33_34_multi_range_floors_and_lazy_pc_agg()
     test_issue35_multicast_l2_star_guard_and_nvhbi_peer_l2()
+    test_issue36_floors_sum_warm_l2_flush_env_and_manifest_chown()
     print("ALL argus-core unit tests PASSED!")

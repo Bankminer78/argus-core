@@ -1,5 +1,6 @@
-"""Capture runner: built-in flock locking, void-capture auto-retry, optional manifest & SASS dump."""
+"""Capture runner: built-in flock locking, void-capture auto-retry, L2 flush, optional manifest & SASS dump."""
 from __future__ import annotations
+import ctypes
 import fcntl
 import json
 import os
@@ -101,7 +102,7 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
               period: int | None = None, kernel: str | None = None, skip: int | None = None,
               max_ranges: int | None = None, prof_gated: bool | None = None,
               save_cdi: bool | None = None, allow_replay: bool | None = None,
-              strict_metrics: bool | None = None,
+              strict_metrics: bool | None = None, flush_l2: bool | int | str | None = None,
               rm_cfg: str | None = None, rm_regops: str | None = None,
               reg_ovr: str | None = None, reg_add: str | None = None,
               base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -135,6 +136,13 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
     _set_or_default("ARGUS_SAVE_CDI", ("1" if save_cdi else "0") if save_cdi is not None else None, "0")
     _set_or_default("ARGUS_ALLOW_REPLAY", ("1" if allow_replay else "0") if allow_replay is not None else None, "0")
     _set_or_default("ARGUS_STRICT_METRICS", ("1" if strict_metrics else "0") if strict_metrics is not None else None, "0")
+    if flush_l2 is not None:
+        if isinstance(flush_l2, bool):
+            env["ARGUS_FLUSH_L2"] = "1" if flush_l2 else "0"
+        else:
+            env["ARGUS_FLUSH_L2"] = str(flush_l2)
+    else:
+        env.setdefault("ARGUS_FLUSH_L2", "0")
     if kernel:
         env["ARGUS_KERNEL"] = kernel
     if metrics:
@@ -248,9 +256,11 @@ def _resolve_caller_uid_gid(out_dir: Path, existing_parent: Path | None = None) 
 
 
 def chown_to_caller(out_dir: Path, *, extra_dirs: list[Path] | None = None,
+                    extra_files: list[Path] | None = None,
                     existing_parent: Path | None = None) -> None:
-    """Hand ownership of `out_dir`, all files inside it (including dotfiles), and newly created
-    ancestor directories back to the invoking non-root user when running under sudo."""
+    """Hand ownership of `out_dir`, all files inside it (including dotfiles), newly created
+    ancestor directories, and root-owned external artifacts (e.g. `--manifest` / `--op-marks`)
+    back to the invoking non-root user when running under sudo."""
     ug = _resolve_caller_uid_gid(out_dir, existing_parent=existing_parent)
     if ug is None:
         return
@@ -265,6 +275,12 @@ def chown_to_caller(out_dir: Path, *, extra_dirs: list[Path] | None = None,
     for d in (extra_dirs or []):
         if d.exists():
             _safe_lchown(d)
+    for f in (extra_files or []):
+        try:
+            if f.exists() and f.lstat().st_uid == 0:
+                _safe_lchown(f)
+        except OSError:
+            pass
     if not out_dir.exists():
         return
     _safe_lchown(out_dir)
@@ -274,6 +290,96 @@ def chown_to_caller(out_dir: Path, *, extra_dirs: list[Path] | None = None,
             _safe_lchown(rp / name)
         for name in files:
             _safe_lchown(rp / name)
+
+
+def flush_l2(size_mb: int | None = None, device: int = 0) -> int:
+    """Scrub the active CUDA device's L2 cache via libcuda Driver API (`>=2x L2`, min 256 MiB).
+
+    Resets persisting L2 lines (`cuCtxResetPersistingL2Cache`), allocates a scratch buffer,
+    executes a synchronous `cuMemsetD32`, and frees it. Works in PyTorch, CuPy, or bare Python
+    scripts (e.g. right before `cudaProfilerStart()`) with zero external dependencies.
+    Returns the exact number of bytes scrubbed.
+    """
+    lib = None
+    for name in ("libcuda.so.1", "libcuda.so"):
+        try:
+            lib = ctypes.CDLL(name)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        raise RuntimeError("argus.flush_l2(): libcuda.so.1 not found")
+
+    c_void_p = ctypes.c_void_p
+    c_int = ctypes.c_int
+    c_uint = ctypes.c_uint
+    c_size_t = ctypes.c_size_t
+    c_uint64 = ctypes.c_uint64
+
+    ctx = c_void_p(0)
+    rc = lib.cuCtxGetCurrent(ctypes.byref(ctx))
+    pushed = False
+    dev = c_int(device)
+    if rc != 0 or not ctx.value:
+        rc = lib.cuInit(c_uint(0))
+        if rc != 0:
+            raise RuntimeError(f"argus.flush_l2(): cuInit failed ({rc})")
+        rc = lib.cuDeviceGet(ctypes.byref(dev), c_int(device))
+        if rc != 0:
+            raise RuntimeError(f"argus.flush_l2(): cuDeviceGet({device}) failed ({rc})")
+        rc = lib.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev)
+        if rc != 0:
+            raise RuntimeError(f"argus.flush_l2(): cuDevicePrimaryCtxRetain failed ({rc})")
+        rc = lib.cuCtxPushCurrent_v2(ctx)
+        if rc != 0:
+            lib.cuDevicePrimaryCtxRelease_v2(dev)
+            raise RuntimeError(f"argus.flush_l2(): cuCtxPushCurrent_v2 failed ({rc})")
+        pushed = True
+    else:
+        lib.cuCtxGetDevice(ctypes.byref(dev))
+
+    try:
+        l2_sz = c_int(0)
+        # CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE = 38
+        lib.cuDeviceGetAttribute(ctypes.byref(l2_sz), c_int(38), dev)
+        if size_mb is not None:
+            nbytes = int(size_mb) << 20
+        else:
+            nbytes = max(256 << 20, max(0, int(l2_sz.value)) * 2)
+        nbytes &= ~3
+        if nbytes < 4:
+            raise ValueError(f"Invalid flush_l2 size: {size_mb!r}")
+
+        reset_fn = getattr(lib, "cuCtxResetPersistingL2Cache", None)
+        if reset_fn is not None:
+            reset_fn()
+
+        ptr = c_uint64(0)
+        alloc_fn = getattr(lib, "cuMemAlloc_v2", lib.cuMemAlloc)
+        memset_fn = getattr(lib, "cuMemsetD32_v2", lib.cuMemsetD32)
+        free_fn = getattr(lib, "cuMemFree_v2", lib.cuMemFree)
+        alloc_fn.argtypes = [ctypes.POINTER(c_uint64), c_size_t]
+        memset_fn.argtypes = [c_uint64, c_uint, c_size_t]
+        free_fn.argtypes = [c_uint64]
+
+        rc = alloc_fn(ctypes.byref(ptr), c_size_t(nbytes))
+        if rc != 0 or not ptr.value:
+            raise RuntimeError(f"argus.flush_l2(): cuMemAlloc({nbytes} B) failed ({rc})")
+        try:
+            rc = memset_fn(ptr, c_uint(0x5A5A5A5A), c_size_t(nbytes // 4))
+            if rc != 0:
+                raise RuntimeError(f"argus.flush_l2(): cuMemsetD32 failed ({rc})")
+            rc = lib.cuCtxSynchronize()
+            if rc != 0:
+                raise RuntimeError(f"argus.flush_l2(): cuCtxSynchronize failed ({rc})")
+        finally:
+            free_fn(ptr)
+        return nbytes
+    finally:
+        if pushed:
+            popped = c_void_p(0)
+            lib.cuCtxPopCurrent_v2(ctypes.byref(popped))
+            lib.cuDevicePrimaryCtxRelease_v2(dev)
 
 
 def disassemble_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
@@ -454,10 +560,12 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             break
 
     # Copy manifest & optional device-side op_marks AFTER capture so runtime-emitted files are preserved.
+    extra_chown_files: list[Path] = []
     if manifest:
         mp = Path(manifest).resolve()
         dst = (out_dir / "manifest.json").resolve()
         if mp.exists():
+            extra_chown_files.append(mp)
             if mp != dst:
                 shutil.copy2(mp, dst)
         else:
@@ -468,6 +576,7 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
         omp = Path(op_marks).resolve()
         om_dst = (out_dir / ("op_marks.csv" if omp.suffix == ".csv" else "op_marks.bin")).resolve()
         if omp.exists():
+            extra_chown_files.append(omp)
             if omp != om_dst:
                 shutil.copy2(omp, om_dst)
         else:
@@ -494,9 +603,10 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             pass
     (out_dir / "argus_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
-    # When invoked via sudo, hand ownership of out_dir, all files inside it, and any newly created
-    # parent directories back to the non-root caller so unprivileged cleanup/analysis works cleanly.
-    chown_to_caller(out_dir, extra_dirs=missing_ancestors, existing_parent=existing_parent)
+    # When invoked via sudo, hand ownership of out_dir, all files inside it, newly created
+    # parent directories, and root-owned --manifest / --op-marks back to the non-root caller.
+    chown_to_caller(out_dir, extra_dirs=missing_ancestors, extra_files=extra_chown_files,
+                    existing_parent=existing_parent)
 
     strict = bool(kwargs.get("strict_metrics")) or os.environ.get("ARGUS_STRICT_METRICS") == "1"
     if dropped:

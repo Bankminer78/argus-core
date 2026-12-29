@@ -487,6 +487,67 @@ class Run:
         sel = rids[skip:] if skip > 0 else rids
         return [self.floors(rid) for rid in sel]  # type: ignore[misc]
 
+    @staticmethod
+    def _apply_manifest_floors(
+        out: dict[str, Any],
+        man: dict[str, Any],
+        mf: dict[str, Any],
+        dram_rd: float | None,
+        xbar_rd: float | None,
+        l2_rd: float | None,
+    ) -> None:
+        if not mf:
+            return
+        out["manifest_floors"] = dict(mf)
+
+        def _pick_pos(keys: tuple[str, ...]) -> float | None:
+            for k in keys:
+                v = mf.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    return float(v)
+            return None
+
+        d_star = _pick_pos(("d_star_bytes", "d_star_dag_bytes", "dram_read_floor_bytes", "dram_floor_bytes", "d_star"))
+        l2_star = _pick_pos(("l2_star_bytes", "l2_star_dag_bytes", "l2_read_floor_bytes", "l2_floor_bytes", "l2_star"))
+        xbar_star = _pick_pos(("xbar_star_bytes", "xbar_read_floor_bytes", "l1tex_read_floor_bytes"))
+        mc_raw = mf.get("mc_mode", man.get("mc_mode", 0))
+        is_multicast = (
+            (isinstance(mc_raw, (int, float)) and not isinstance(mc_raw, bool) and mc_raw >= 1)
+            or bool(mf.get("multicast"))
+        )
+
+        if d_star is not None:
+            out["d_star_bytes"] = d_star
+            if dram_rd is not None:
+                out["d_star_ratio"] = dram_rd / d_star
+                out["l2_warm_entry"] = bool(dram_rd < 0.5 * d_star)
+        if xbar_star is not None:
+            out["xbar_star_bytes"] = xbar_star
+            if xbar_rd is not None:
+                out["xbar_star_ratio"] = xbar_rd / xbar_star
+        if l2_star is not None:
+            out["l2_star_bytes"] = l2_star
+            if xbar_rd is not None:
+                out["xbar_read_ratio"] = xbar_rd / l2_star
+            if l2_rd is not None:
+                out["lts_read_ratio"] = l2_rd / l2_star
+            if is_multicast:
+                if l2_rd is not None:
+                    out["l2_star_ratio"] = l2_rd / l2_star
+                    out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+                else:
+                    out["l2_star_ratio"] = None
+                    out["l2_star_metric"] = None
+            elif xbar_star is not None and l2_rd is not None:
+                out["l2_star_ratio"] = l2_rd / l2_star
+                out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+            elif xbar_rd is not None:
+                out["l2_star_ratio"] = xbar_rd / l2_star
+                out["l2_star_metric"] = "l1tex__m_xbar2l1tex_read_bytes.sum"
+            elif l2_rd is not None:
+                out["l2_star_ratio"] = l2_rd / l2_star
+                out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+
     def floors(
         self,
         range_idx: int | str | None = -1,
@@ -500,9 +561,13 @@ class Run:
             range_idx:
                 - `int` (default `-1` = last launch): single captured range ID (negative indices index available ranges).
                 - `"avg"` / `"mean"` or `"median"`: aggregate across all captured ranges (after `skip` warmup ranges).
+                - `"sum"`: sum additive counters (`wall_us`, `dram_*_bytes`, `xbar_read_bytes`, `l2_*_bytes`,
+                  `tc_cycles_sm_sum`, `active_cycles_sm_sum`, `active_cycles_max_sm`, ...) across all ranges after
+                  `skip` and recompute cycle-weighted `cmfu_*`, `skew`, `d_star_ratio`, `l2_star_ratio`, and
+                  `l2_warm_entry` against the step manifest (for multi-launch heterogeneous DAGs such as Fwd+Bwd).
                 - `None`: return `list[dict]` across all captured ranges (equivalent to `floors_all(skip=skip)`).
             launch: Explicit range index alias for `range_idx`.
-            skip: Number of initial warmup ranges to drop when aggregating (`"avg"`/`"median"`) or listing (`None`).
+            skip: Number of initial warmup ranges to drop when aggregating (`"avg"`/`"median"`/`"sum"`) or listing (`None`).
 
         Cycle MFU notes (CUPTI AutoRange boundary on fast kernels):
             - `cmfu_slowest_sm = tc_cycles_sm_sum / (num_sms * active_cycles_max_sm)` uses `sm__cycles_active.sum`
@@ -512,27 +577,122 @@ class Run:
             - `cmfu_elapsed = tc_cycles_sm_sum / elapsed_cycles_sm_sum` includes CUPTI AutoRange prologue/epilogue
               serialization idle clocks (`cupti_boundary_idle_cycles = elapsed_cycles_max_sm - active_cycles_max_sm`,
               typically ~80-150 us on B200) where 0 warps are resident, depressing `cmfu_elapsed` on sub-ms kernels.
+            - `l2_warm_entry` is `True` when `d_star_bytes > 0` and `dram_read_bytes < 0.5 * d_star_bytes` (use
+              `--flush-l2` or `argus.flush_l2()` before `cudaProfilerStart()` for cold DRAM floors).
         """
         if launch is None and range_idx is None:
             return self.floors_all(skip=skip)
 
         if launch is None and isinstance(range_idx, str):
             mode = range_idx.lower().strip()
-            if mode not in ("avg", "mean", "median"):
-                raise ValueError(f"Unknown range_idx aggregation {range_idx!r}; expected int, None, 'avg', 'mean', or 'median'")
+            if mode not in ("avg", "mean", "median", "sum"):
+                raise ValueError(f"Unknown range_idx aggregation {range_idx!r}; expected int, None, 'avg', 'mean', 'median', or 'sum'")
             rows = self.floors_all(skip=skip)
             if not rows:
                 raise ValueError(f"No ranges remaining after skip={skip} in {self.dir}")
+            kernels = [r["kernel"] for r in rows if "kernel" in r]
+            if mode == "sum":
+                agg_out: dict[str, Any] = {
+                    "agg": "sum",
+                    "num_ranges": len(rows),
+                    "range_indices": [int(r["range_idx"]) for r in rows],
+                }
+                if kernels:
+                    agg_out["kernel"] = kernels[0] if len(set(kernels)) == 1 else kernels
+                num_sms_vals = [int(r["num_sms"]) for r in rows if "num_sms" in r]
+                if num_sms_vals:
+                    agg_out["num_sms"] = max(num_sms_vals)
+                act_sms_vals = [int(r["active_sms"]) for r in rows if "active_sms" in r]
+                if act_sms_vals:
+                    agg_out["active_sms"] = max(act_sms_vals)
+                for ak in (
+                    "wall_us",
+                    "tc_cycles_sm_sum", "active_cycles_sm_sum", "elapsed_cycles_sm_sum",
+                    "active_cycles_max_sm", "elapsed_cycles_max_sm", "cupti_boundary_idle_cycles",
+                    "dram_read_bytes", "dram_write_bytes",
+                    "xbar_read_bytes", "l2_read_bytes", "l2_write_bytes", "l2_red_bytes",
+                ):
+                    vals = [float(r[ak]) for r in rows if ak in r and isinstance(r[ak], (int, float)) and not isinstance(r[ak], bool)]
+                    if vals:
+                        agg_out[ak] = float(sum(vals))
+                tc_sum = agg_out.get("tc_cycles_sm_sum")
+                active_sum = agg_out.get("active_cycles_sm_sum")
+                elapsed_sum = agg_out.get("elapsed_cycles_sm_sum")
+                if tc_sum is not None and active_sum is not None and active_sum > 0:
+                    agg_out["cmfu_active"] = tc_sum / active_sum
+                if tc_sum is not None and elapsed_sum is not None and elapsed_sum > 0:
+                    agg_out["cmfu_elapsed"] = tc_sum / elapsed_sum
+                if tc_sum is not None:
+                    slow_denom = 0.0
+                    slow_ok = True
+                    for r in rows:
+                        ns = r.get("num_sms")
+                        dm = r.get("active_cycles_max_sm")
+                        if not (dm and dm > 0):
+                            dm = r.get("elapsed_cycles_max_sm")
+                        if ns and dm and dm > 0:
+                            slow_denom += float(ns) * float(dm)
+                        else:
+                            slow_ok = False
+                            break
+                    if slow_ok and slow_denom > 0:
+                        agg_out["cmfu_slowest_sm"] = tc_sum / slow_denom
+                    act_denom = 0.0
+                    act_ok = True
+                    for r in rows:
+                        ans = r.get("active_sms")
+                        adm = r.get("active_cycles_max_sm")
+                        if ans and adm and adm > 0:
+                            act_denom += float(ans) * float(adm)
+                        else:
+                            act_ok = False
+                            break
+                    if act_ok and act_denom > 0:
+                        agg_out["cmfu_slowest_active_sm"] = tc_sum / act_denom
+                        if active_sum is not None:
+                            agg_out["skew"] = 1.0 - active_sum / act_denom
+                if "xbar_read_bytes" in agg_out and active_sum is not None and active_sum > 0:
+                    agg_out["xbar_bytes_per_clk_sm"] = agg_out["xbar_read_bytes"] / active_sum
+                for nested in ("l2_miss_bytes", "l2_hit_bytes"):
+                    sub_dicts = [r[nested] for r in rows if isinstance(r.get(nested), dict)]
+                    if sub_dicts:
+                        sub_keys = list(dict.fromkeys(sk for sd in sub_dicts for sk in sd.keys()))
+                        agg_out[nested] = {
+                            sk: float(sum(sd[sk] for sd in sub_dicts if sk in sd))
+                            for sk in sub_keys
+                        }
+                man = self.manifest()
+                raw_f = man.get("floors")
+                mf_sum: dict[str, Any] = {}
+                if isinstance(raw_f, dict):
+                    mf_sum = raw_f
+                elif isinstance(raw_f, list) and raw_f:
+                    row_mfs = [r["manifest_floors"] for r in rows if isinstance(r.get("manifest_floors"), dict)]
+                    if row_mfs:
+                        mf_sum = dict(row_mfs[0])
+                        for fk in (
+                            "d_star_bytes", "d_star_dag_bytes", "dram_read_floor_bytes", "dram_floor_bytes", "d_star",
+                            "l2_star_bytes", "l2_star_dag_bytes", "l2_read_floor_bytes", "l2_floor_bytes", "l2_star",
+                            "xbar_star_bytes", "xbar_read_floor_bytes", "l1tex_read_floor_bytes",
+                        ):
+                            fvals = [float(rm[fk]) for rm in row_mfs if fk in rm and isinstance(rm[fk], (int, float)) and not isinstance(rm[fk], bool)]
+                            if fvals:
+                                mf_sum[fk] = float(sum(fvals))
+                self._apply_manifest_floors(
+                    agg_out, man, mf_sum,
+                    agg_out.get("dram_read_bytes"), agg_out.get("xbar_read_bytes"), agg_out.get("l2_read_bytes"),
+                )
+                return agg_out
+
             agg_fn = np.mean if mode in ("avg", "mean") else np.median
-            agg_out: dict[str, Any] = {
+            agg_out = {
                 "agg": "avg" if mode in ("avg", "mean") else "median",
                 "num_ranges": len(rows),
                 "range_indices": [int(r["range_idx"]) for r in rows],
             }
-            kernels = [r["kernel"] for r in rows if "kernel" in r]
             if kernels:
                 agg_out["kernel"] = kernels[0] if len(set(kernels)) == 1 else kernels
-            skip_keys = {"range_idx", "kernel", "manifest_floors", "l2_star_metric", "l2_miss_bytes", "l2_hit_bytes"}
+            skip_keys = {"range_idx", "kernel", "manifest_floors", "l2_star_metric", "l2_miss_bytes", "l2_hit_bytes", "l2_warm_entry"}
             all_keys = list(dict.fromkeys(k for r in rows for k in r.keys()))
             for k in all_keys:
                 if k in skip_keys:
@@ -555,6 +715,8 @@ class Run:
                     if meta_k in r:
                         agg_out[meta_k] = r[meta_k]
                         break
+            if isinstance(agg_out.get("d_star_bytes"), (int, float)) and agg_out["d_star_bytes"] > 0 and "dram_read_bytes" in agg_out:
+                agg_out["l2_warm_entry"] = bool(agg_out["dram_read_bytes"] < 0.5 * agg_out["d_star_bytes"])
             return agg_out
 
         idx = launch if launch is not None else int(range_idx)  # type: ignore[arg-type]
@@ -724,55 +886,7 @@ class Run:
                 if isinstance(cand, dict):
                     mf = cand
 
-        if mf:
-            out["manifest_floors"] = dict(mf)
-
-            def _pick_pos(keys: tuple[str, ...]) -> float | None:
-                for k in keys:
-                    v = mf.get(k)
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                        return float(v)
-                return None
-
-            d_star = _pick_pos(("d_star_bytes", "d_star_dag_bytes", "dram_read_floor_bytes", "dram_floor_bytes", "d_star"))
-            l2_star = _pick_pos(("l2_star_bytes", "l2_star_dag_bytes", "l2_read_floor_bytes", "l2_floor_bytes", "l2_star"))
-            xbar_star = _pick_pos(("xbar_star_bytes", "xbar_read_floor_bytes", "l1tex_read_floor_bytes"))
-            mc_raw = mf.get("mc_mode", man.get("mc_mode", 0))
-            is_multicast = (
-                (isinstance(mc_raw, (int, float)) and not isinstance(mc_raw, bool) and mc_raw >= 1)
-                or bool(mf.get("multicast"))
-            )
-
-            if d_star is not None:
-                out["d_star_bytes"] = d_star
-                if dram_rd is not None:
-                    out["d_star_ratio"] = dram_rd / d_star
-            if xbar_star is not None:
-                out["xbar_star_bytes"] = xbar_star
-                if xbar_rd is not None:
-                    out["xbar_star_ratio"] = xbar_rd / xbar_star
-            if l2_star is not None:
-                out["l2_star_bytes"] = l2_star
-                if xbar_rd is not None:
-                    out["xbar_read_ratio"] = xbar_rd / l2_star
-                if l2_rd is not None:
-                    out["lts_read_ratio"] = l2_rd / l2_star
-                if is_multicast:
-                    if l2_rd is not None:
-                        out["l2_star_ratio"] = l2_rd / l2_star
-                        out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
-                    else:
-                        out["l2_star_ratio"] = None
-                        out["l2_star_metric"] = None
-                elif xbar_star is not None and l2_rd is not None:
-                    out["l2_star_ratio"] = l2_rd / l2_star
-                    out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
-                elif xbar_rd is not None:
-                    out["l2_star_ratio"] = xbar_rd / l2_star
-                    out["l2_star_metric"] = "l1tex__m_xbar2l1tex_read_bytes.sum"
-                elif l2_rd is not None:
-                    out["l2_star_ratio"] = l2_rd / l2_star
-                    out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+        self._apply_manifest_floors(out, man, mf, dram_rd, xbar_rd, l2_rd)
 
         return out
 

@@ -13,6 +13,7 @@
 //   ARGUS_SKIP         launches to skip (default: 0)
 //   ARGUS_MAX_RANGES   max launches to capture (default: 256; 0 = unlimited)
 //   ARGUS_PROF_GATED   1 = only inside cudaProfilerStart/Stop (default: 0)
+//   ARGUS_FLUSH_L2     1 = scrub L2 (>=2x L2, min 256 MiB) at capture window entry; "each" = before every captured launch; N>1 = N MiB (default: 0)
 //   ARGUS_HWBUF_MB     PM hardware buffer MB (default: 256)
 //   ARGUS_CHUNK        PM minimum CounterDataImage samples (default: 16384 * ceil(100/interval_ns); auto-scales with wall_us/interval_ns)
 #include <cupti_target.h>
@@ -286,6 +287,8 @@ static int g_skip = 0, g_max = 256, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_
 static bool g_warned_max = false;
 static bool g_gated = false, g_active = true, g_ready = false, g_tried = false, g_in_range = false;
 static bool g_save_cdi = false, g_allow_replay = false, g_strict_metrics = false;
+static bool g_flush_l2 = false, g_flush_each = false, g_need_flush = false, g_in_flush = false;
+static size_t g_flush_l2_bytes = 0;
 static uint64_t g_interval_ns = 100;
 static size_t g_hwbuf = 256ull << 20, g_chunk = 16384, g_cdi_max_samples = 0;
 static std::atomic<bool> g_cleaned{false};
@@ -681,8 +684,30 @@ static const char* kname(const CUpti_CallbackData* cb, CUfunction fn) {
     return n ? n : "?";
 }
 
+static void flush_l2_ctx(CUcontext ctx) {
+    if (!ctx) return;
+    g_in_flush = true;
+    size_t bytes = g_flush_l2_bytes;
+    if (bytes == 0) {
+        CUdevice dev = 0;
+        int l2 = 0;
+        if (cuCtxGetDevice(&dev) == CUDA_SUCCESS)
+            cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
+        bytes = std::max<size_t>(256ull << 20, l2 > 0 ? (size_t)l2 * 2ull : 0ull);
+    }
+    bytes &= ~3ull;
+    cuCtxResetPersistingL2Cache();
+    CUdeviceptr p = 0;
+    if (bytes >= 4 && cuMemAlloc(&p, bytes) == CUDA_SUCCESS && p) {
+        cuMemsetD32(p, 0x5A5A5A5Au, bytes / 4);
+        cuCtxSynchronize();
+        cuMemFree(p);
+    }
+    g_in_flush = false;
+}
+
 static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id, const void* data) {
-    if (g_cleaned.load()) return;
+    if (g_cleaned.load() || g_in_flush) return;
     if (dom == CUPTI_CB_DOMAIN_RESOURCE) {
         if (id == CUPTI_CBID_RESOURCE_CONTEXT_DESTROY_STARTING) pm_cleanup();
         else if (id == CUPTI_CBID_RESOURCE_MODULE_LOADED && data) {
@@ -708,7 +733,7 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
     if (dom == CUPTI_CB_DOMAIN_RUNTIME_API) {
         auto* cb = (const CUpti_CallbackData*)data;
         if (cb->callbackSite == CUPTI_API_ENTER) {
-            if (id == CUPTI_RUNTIME_TRACE_CBID_cudaProfilerStart_v4000) g_active = true;
+            if (id == CUPTI_RUNTIME_TRACE_CBID_cudaProfilerStart_v4000) { g_active = true; if (g_flush_l2) g_need_flush = true; }
             else if (id == CUPTI_RUNTIME_TRACE_CBID_cudaProfilerStop_v4000) g_active = false;
             else if (id == CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020) pm_cleanup();
         }
@@ -716,7 +741,7 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
     }
     if (dom != CUPTI_CB_DOMAIN_DRIVER_API) return;
     auto* cb = (const CUpti_CallbackData*)data;
-    if (id == CUPTI_DRIVER_TRACE_CBID_cuProfilerStart) { if (cb->callbackSite == CUPTI_API_ENTER) g_active = true; return; }
+    if (id == CUPTI_DRIVER_TRACE_CBID_cuProfilerStart) { if (cb->callbackSite == CUPTI_API_ENTER) { g_active = true; if (g_flush_l2) g_need_flush = true; } return; }
     if (id == CUPTI_DRIVER_TRACE_CBID_cuProfilerStop)  { if (cb->callbackSite == CUPTI_API_ENTER) g_active = false; return; }
     if (id == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy || id == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2) {
         if (cb->callbackSite == CUPTI_API_ENTER) pm_cleanup();
@@ -748,6 +773,10 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
         CUcontext ctx = nullptr; cuCtxGetCurrent(&ctx);
         if (!setup_pm(ctx)) return;
         cuCtxSynchronize();
+        if (g_flush_l2 && (g_need_flush || g_flush_each)) {
+            g_need_flush = false;
+            flush_l2_ctx(ctx);
+        }
         if (g_mode == "range") {
             memset(g_cdi.data(), 0, g_cdi.size());
             CUpti_RangeProfiler_CounterDataImage_Initialize_Params di = {CUpti_RangeProfiler_CounterDataImage_Initialize_Params_STRUCT_SIZE};
@@ -795,6 +824,18 @@ extern "C" int InitializeInjection(void) {
     g_save_cdi = atoi(env("ARGUS_SAVE_CDI", "0").c_str()) != 0;
     g_allow_replay = atoi(env("ARGUS_ALLOW_REPLAY", "0").c_str()) != 0;
     g_strict_metrics = atoi(env("ARGUS_STRICT_METRICS", "0").c_str()) != 0;
+    {
+        std::string fl = env("ARGUS_FLUSH_L2", "0");
+        if (fl == "each" || fl == "all") {
+            g_flush_l2 = true; g_flush_each = true; g_flush_l2_bytes = 0;
+        } else if (fl == "1" || fl == "true" || fl == "yes") {
+            g_flush_l2 = true; g_flush_each = false; g_flush_l2_bytes = 0;
+        } else {
+            long long mb = atoll(fl.c_str());
+            if (mb > 1) { g_flush_l2 = true; g_flush_each = false; g_flush_l2_bytes = (size_t)mb << 20; }
+        }
+        g_need_flush = g_flush_l2 && !g_gated;
+    }
     g_interval_ns = (uint64_t)atoll(env("ARGUS_INTERVAL_NS", "100").c_str());
     g_hwbuf = (size_t)atoll(env("ARGUS_HWBUF_MB", "256").c_str()) << 20;
     const char* chunk_env = getenv("ARGUS_CHUNK");
