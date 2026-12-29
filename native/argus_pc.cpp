@@ -107,6 +107,7 @@ static bool pc_setup(CUcontext ctx) {
     char lp[512];
     snprintf(lp, sizeof lp, "%s/%s_launches.jsonl", g_dir.c_str(), g_tag.c_str());
     g_launchf = fopen(lp, "a");
+    tap_mark("gate=1 range=%d period=%d total=%llu", -1, g_period, 0);
     return true;
 }
 
@@ -218,11 +219,13 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
         g_in_range = false;
         if (!g_ok || idx < g_skip || g_cap >= g_max) return;
         cuCtxSynchronize();
+        tap_mark("start range=%d period=%d total=%llu", idx, g_period, 0);
         CUpti_PCSamplingStartParams p = {CUpti_PCSamplingStartParamsSize}; p.ctx = g_ctx;
         if (cuptiPCSamplingStart(&p) == CUPTI_SUCCESS) {
             g_in_range = true; g_cur_idx = idx; g_cur_kname = kn; g_cap++;
-            tap_mark("start range=%d period=%d total=%llu", idx, g_period, 0);
             g_t0 = std::chrono::steady_clock::now();
+        } else {
+            tap_mark("stop range=%d period=%d total=%llu", idx, g_period, 0);
         }
     } else if (g_in_range) {
         cuCtxSynchronize();

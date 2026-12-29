@@ -448,6 +448,55 @@ def test_issue18_info_units_metric_and_pc_agg() -> None:
         assert raw_rows == agg_rows
 
 
+def test_issue19_preceding_helper_kernel_pc_base() -> None:
+    from argus.pma import _calibrate_pc_base
+    # Issue #19: k_l2_flush (~528-640 B below kmin) leaves tail PMA packets at B - 0x210..B - 0x10.
+    # _calibrate_pc_base must NOT anchor to min(pc) = B - 0x210!
+    B_kmin = 0x7F3A_275B_0C00  # 128-byte aligned
+    helper_tail = [B_kmin - 0x210 + i * 0x10 for i in range(20)]  # 20 distinct helper PCs below kmin
+    kmin_pcs = [B_kmin + 0x00, B_kmin + 0x70] + [B_kmin + 2784] * 1000 + [B_kmin + 0x4F50] * 800 + [B_kmin + 0x6610] * 500
+    pcs = np.array(helper_tail + kmin_pcs, dtype=np.uint64)
+
+    # Case 1: Full CUPTI CSV for kmin (with non-zero offsets)
+    cupti_full = {2784: 1000, 0x4F50: 800, 0x6610: 500}
+    assert _calibrate_pc_base(pcs, cupti_full) == B_kmin
+
+    # Case 2: Stripped / prologue-only CUPTI CSV + 20 helper PCs below kmin + SASS offsets
+    cupti_prologue = {0x00: 1, 0x70: 5}
+    sass_offs = set(range(0, 0x6700, 0x10))
+    assert _calibrate_pc_base(pcs, cupti_prologue, sass_offsets=sass_offs) == B_kmin
+
+    # Case 3: Empty CUPTI CSV (e.g. unsymbolized cubin) + SASS offsets + preceding helper tail
+    assert _calibrate_pc_base(pcs, {}, sass_offsets=sass_offs) == B_kmin
+
+    # End-to-end Run.sql(pc_agg LEFT JOIN sass) with negative helper pc_offset rows still aligns 100% of kmin
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        pkts = (
+            _make_pma_pkt(1064, _enc_sm100(B_kmin - 0x210, 8, 1, 1))
+            + _make_pma_pkt(1064, _enc_sm100(B_kmin + 2784, 6, 4, 1) + _enc_sm100(B_kmin + 2784, 6, 4, 1))
+        )
+        (p / "cap_pma.bin").write_bytes(pkts)
+        (p / "cap_pc_r0.csv").write_text(
+            "pc_offset,reason,samples,crc,func\n"
+            "0,wait,1,1,k_l2_flush\n"
+            "2784,wait,2,2,kmin\n"
+        )
+        (p / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin", "samples": 2}) + "\n")
+        (p / "sass.txt").write_text(
+            "code for sm_100a\nFunction : kmin\n"
+            "/*0ae0*/ SYNCS.PHASECHK.TRANS64.TRYWAIT R0 ; /* 0x1 */\n"
+            "/*0cf0*/ LDS.128 R4, [R0] ; /* 0x2 */\n"
+        )
+        r = argus.open(p, tag="cap")
+        rows = r.sql(
+            "SELECT p.pc_offset, s.op, SUM(p.samples) AS n "
+            "FROM pc_agg p JOIN sass s ON p.func=s.func AND p.pc_offset=s.pc_offset "
+            "GROUP BY p.pc_offset, s.op"
+        )
+        assert rows == [{"pc_offset": 2784, "op": "SYNCS.PHASECHK.TRANS64.TRYWAIT", "n": 2}]
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -462,4 +511,5 @@ if __name__ == "__main__":
     test_auto_preserves_env_and_python_dash_c()
     test_dynamic_manifest_floors_op_marks_and_strict_json()
     test_issue18_info_units_metric_and_pc_agg()
+    test_issue19_preceding_helper_kernel_pc_base()
     print("ALL argus-core unit tests PASSED!")

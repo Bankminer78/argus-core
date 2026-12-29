@@ -95,7 +95,20 @@ class Run:
         if self._pc_cache is None:
             p = self.dir / f"{self.tag}_pma.bin"
             csvs = sorted(self.dir.glob(f"{self.tag}_pc_r*.csv"))
-            self._pc_cache = decode_pma(p, arch=self.arch, cupti_csv=csvs[0] if csvs else None) if p.exists() else (np.empty(0), {}, {})
+            kernel = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+            sass_rows = self.sass()
+            if kernel and sass_rows:
+                matched_offs = {r["pc_offset"] for r in sass_rows if kernel in r["func"]}
+                sass_offs: set[int] | None = matched_offs if matched_offs else {r["pc_offset"] for r in sass_rows}
+            elif sass_rows:
+                sass_offs = {r["pc_offset"] for r in sass_rows}
+            else:
+                sass_offs = None
+            self._pc_cache = (
+                decode_pma(p, arch=self.arch, cupti_csv=csvs[0] if csvs else None,
+                           kernel=kernel, sass_offsets=sass_offs)
+                if p.exists() else (np.empty(0), {}, {})
+            )
         return self._pc_cache[0]
 
     def stall_keymap(self) -> dict[int, str]:
@@ -320,9 +333,11 @@ class Run:
                 wp_a = pc["warp"]
                 sk_a = pc["stall_key"]
                 ni_a = pc["not_issued"]
-                if int(off_a.min()) >= 0 and int(off_a.max()) < (1 << 40) and int(sm_a.min()) >= 0 and int(sm_a.max()) < 1024:
+                off_min = int(off_a.min())
+                off_span = int(off_a.max()) - off_min
+                if off_span < (1 << 40) and int(sm_a.min()) >= 0 and int(sm_a.max()) < 1024:
                     keys = (
-                        (off_a.astype(np.uint64) << np.uint64(23))
+                        ((off_a - off_min).astype(np.uint64) << np.uint64(23))
                         | (sm_a.astype(np.uint64) << np.uint64(13))
                         | (wp_a.astype(np.uint64) << np.uint64(7))
                         | (sk_a.astype(np.uint64) << np.uint64(1))

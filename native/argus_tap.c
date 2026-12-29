@@ -46,6 +46,7 @@ static __thread int in_hook = 0;
 static FILE* logf_ = NULL;
 static int dumpfd = -1;
 static int quiet = 1;
+static int tap_gated = 0, tap_on = 1;
 static uint64_t dumped = 0;
 
 #define NM 4096
@@ -78,8 +79,13 @@ static void init_once(void) {
 void argus_tap_mark(const char* text) {
     pthread_mutex_lock(&mu);
     init_once();
+    if (text) {
+        if (strncmp(text, "gate=1", 6) == 0) { tap_gated = 1; tap_on = 0; }
+        else if (strncmp(text, "start ", 6) == 0) { tap_on = 1; }
+        else if (strncmp(text, "stop ", 5) == 0) { tap_on = 0; }
+    }
     if (logf_) {
-        fprintf(logf_, "MARK %s dumped=%llu\n", text, (unsigned long long)dumped);
+        fprintf(logf_, "MARK %s dumped=%llu\n", text ? text : "", (unsigned long long)dumped);
         fflush(logf_);
     }
     pthread_mutex_unlock(&mu);
@@ -87,6 +93,7 @@ void argus_tap_mark(const char* text) {
 
 static void copy_upto(uint64_t end) {
     if (end <= pma_copied) return;
+    if (tap_gated && !tap_on) { pma_copied = end; return; }
     uint64_t n = end - pma_copied;
     if (!pma_cpu || !pma_size || dumpfd < 0) { pma_copied = end; return; }
     while (n) {

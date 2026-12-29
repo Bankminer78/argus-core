@@ -257,51 +257,118 @@ def _extract_9b_records(pkts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
             np.concatenate(seq_chunks), np.concatenate(pkt_chunks))
 
 
-def _load_cupti_pc_offsets(csv_path: str | Path) -> dict[int, int]:
-    """Return {pc_offset: total_samples} from CUPTI's pc_r*.csv."""
-    counts: dict[int, int] = collections.Counter()
+def _load_cupti_pc_offsets(csv_path: str | Path, kernel: str = "") -> dict[int, int]:
+    """Return {pc_offset: total_samples} from CUPTI's pc_r*.csv (filtered to `kernel` when matched)."""
+    all_counts: dict[int, int] = collections.Counter()
+    filt_counts: dict[int, int] = collections.Counter()
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
-            counts[int(row["pc_offset"])] += int(row["samples"])
-    return dict(counts)
+            off = int(row["pc_offset"])
+            samp = int(row["samples"])
+            all_counts[off] += samp
+            if kernel and kernel in (row.get("func") or ""):
+                filt_counts[off] += samp
+    return dict(filt_counts) if filt_counts else dict(all_counts)
 
 
-def _calibrate_pc_base(pcs: np.ndarray, cupti_counts: dict[int, int]) -> int:
+def _calibrate_pc_base(pcs: np.ndarray, cupti_counts: dict[int, int],
+                       sass_offsets: set[int] | None = None) -> int:
     """Find exact virtual-address base so (pc - base) matches CUPTI's pc_offset distribution.
 
-    Enforces `0 <= base <= pcs.min()` so pc_offset is never negative (critical on stripped or
-    hand-assembled cubins where ELF st_size truncates CUPTI's parsed CSV to the prologue).
+    Handles both:
+    - Stripped / hand-assembled cubins where CUPTI CSV is truncated to the prologue (Issue #7).
+    - Preceding helper-kernel tail packets (e.g. k_l2_flush loaded below --kernel) that make
+      min(pcs) lower than the target kernel's true base (Issue #19).
     """
-    if len(pcs) == 0 or not cupti_counts:
-        return int(pcs.min()) if len(pcs) else 0
+    if len(pcs) == 0:
+        return 0
     uniq_pcs, counts = np.unique(pcs, return_counts=True)
+    total_samples = int(len(pcs))
     pc_min = int(uniq_pcs[0])
-    # Pair both hottest AND lowest raw PCs with hottest AND lowest CUPTI offsets so prologue-only CSVs align cleanly
-    top_idx = np.argsort(counts)[::-1][:8]
-    raw_cands = list(dict.fromkeys([int(uniq_pcs[i]) for i in top_idx] + [int(p) for p in uniq_pcs[:8]]))
-    cup_cands = list(dict.fromkeys([c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:8]] + sorted(cupti_counts.keys())[:8]))
+
+    # Identify code-cluster starts (jumps >= 64 B or 128 B-aligned PCs) so helper kernels below
+    # the target kernel cannot crowd out the target kernel's prologue PC candidates.
+    cluster_starts: list[int] = [pc_min]
+    if len(uniq_pcs) > 1:
+        gaps = np.flatnonzero(np.diff(uniq_pcs) >= 64) + 1
+        cluster_starts.extend(int(uniq_pcs[i]) for i in gaps[:32])
+    aligned_pcs = [int(p) for p in uniq_pcs if (int(p) & 0x7F) == 0][:32]
+
+    if not cupti_counts:
+        if sass_offsets:
+            max_sass = max(sass_offsets)
+            cands = list(dict.fromkeys(cluster_starts + aligned_pcs + [int(p) & ~0x7F for p in cluster_starts]))
+            best_b, best_sc = pc_min, (-1, -1, -1)
+            for b in cands:
+                if b < 0:
+                    continue
+                in_range = int(counts[uniq_pcs >= b].sum())
+                if in_range * 2 < total_samples:
+                    continue
+                in_s = 0
+                for p, cnt in zip(uniq_pcs.tolist(), counts.tolist()):
+                    off = p - b
+                    if 0 <= off <= max_sass and off in sass_offsets:
+                        in_s += cnt
+                sc = (in_s, 1 if (b & 0x7F) == 0 else 0, in_range)
+                if sc > best_sc:
+                    best_sc, best_b = sc, b
+            return best_b
+        return pc_min
+
+    top_idx = np.argsort(counts)[::-1][:16]
+    raw_cands = list(dict.fromkeys(
+        [int(uniq_pcs[i]) for i in top_idx]
+        + [int(p) for p in uniq_pcs[:16]]
+        + cluster_starts
+        + aligned_pcs
+    ))
+    cup_cands = list(dict.fromkeys(
+        [c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:16]]
+        + sorted(cupti_counts.keys())[:16]
+    ))
     cup_set = set(cupti_counts.keys())
-    best_base, best_score = pc_min, (-1, -1)
+    max_sass = max(sass_offsets) if sass_offsets else -1
+    uniq_list = uniq_pcs.tolist()
+    cnt_list = counts.tolist()
+
+    best_base = pc_min
+    best_score: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+    seen_bases: set[int] = set()
     for r_pc in raw_cands:
         for c_off in cup_cands:
             base = r_pc - c_off
-            if base < 0 or base > pc_min:
+            if base < 0 or base in seen_bases:
+                continue
+            seen_bases.add(base)
+            # Require majority of samples to lie at pc >= base (allows stray lower-VA helper tail packets
+            # while rejecting spurious shifts into the middle of the hot loop).
+            in_range = int(counts[uniq_pcs >= base].sum())
+            if in_range * 2 < total_samples:
                 continue
             hits = 0
             weight = 0
-            for p in uniq_pcs:
-                off = int(p) - base
+            in_sass = 0
+            for p, cnt in zip(uniq_list, cnt_list):
+                off = p - base
+                if off < 0:
+                    continue
                 if off in cup_set:
                     hits += 1
                     weight += cupti_counts[off]
-            score = (hits, weight)
+                if sass_offsets is not None and off <= max_sass and off in sass_offsets:
+                    in_sass += cnt
+            aligned = 1 if (base & 0x7F) == 0 else 0
+            score = (hits, weight, in_sass, aligned, in_range)
             if score > best_score:
                 best_score, best_base = score, base
     return best_base
 
 
 def decode_pma(pma_path: str | Path, arch: str = "auto",
-               cupti_csv: str | Path | None = None) -> tuple[np.ndarray, dict, dict[int, str]]:
+               cupti_csv: str | Path | None = None,
+               kernel: str = "",
+               sass_offsets: set[int] | None = None) -> tuple[np.ndarray, dict, dict[int, str]]:
     """Decode raw PMA packets into a structured PC_DTYPE array, topology dict, and stall keymap.
 
     arch: "sm_90", "sm_100", "sm_120", or "auto" (distinguishes sm_120 vs sm_90/100 from b8 bits).
@@ -341,7 +408,8 @@ def decode_pma(pma_path: str | Path, arch: str = "auto",
         smsp = np.full(n, -1, dtype=np.int8)
         not_issued = ((b8 >> 6) & 1).astype(np.uint8)
 
-    base = _calibrate_pc_base(pc, _load_cupti_pc_offsets(cupti_csv)) if cupti_csv and Path(cupti_csv).exists() else int(pc.min())
+    cupti_counts = _load_cupti_pc_offsets(cupti_csv, kernel=kernel) if cupti_csv and Path(cupti_csv).exists() else {}
+    base = _calibrate_pc_base(pc, cupti_counts, sass_offsets=sass_offsets)
 
     out = np.empty(n, dtype=PC_DTYPE)
     u2sm = topo["unit_to_sm"]
