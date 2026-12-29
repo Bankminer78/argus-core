@@ -14,7 +14,7 @@
 //   ARGUS_MAX_RANGES   max launches to capture (default: 32)
 //   ARGUS_PROF_GATED   1 = only inside cudaProfilerStart/Stop (default: 0)
 //   ARGUS_HWBUF_MB     PM hardware buffer MB (default: 256)
-//   ARGUS_CHUNK        PM minimum CounterDataImage samples (default: 16384; auto-scales with wall_us/interval_ns)
+//   ARGUS_CHUNK        PM minimum CounterDataImage samples (default: 16384 * ceil(100/interval_ns); auto-scales with wall_us/interval_ns)
 #include <cupti_target.h>
 #include <cuda.h>
 #include <cupti.h>
@@ -357,7 +357,7 @@ static bool setup_pm(CUcontext ctx) {
     }
 
     std::string def_m = is_range
-        ? "sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors_srcunit_tex_lookup_hit.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
+        ? "sm__cycles_elapsed.sum,sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
         : "sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.sum,lts__t_sectors_srcunit_tex.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum";
     if (!build_config(is_range ? CUPTI_PROFILER_TYPE_RANGE_PROFILER : CUPTI_PROFILER_TYPE_PM_SAMPLING,
                       split_csv(env("ARGUS_METRICS", def_m.c_str())))) return false;
@@ -450,6 +450,7 @@ static void dump_range(int idx, const std::string& kn, double wall_us) {
 static void dump_pm(int idx, const std::string& kn, double wall_us) {
     CUpti_PmSampling_Stop_Params sp = {CUpti_PmSampling_Stop_Params_STRUCT_SIZE}; sp.pPmSamplingObject = g_pm;
     cuptiPmSamplingStop(&sp);
+    double stop_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - g_t0).count();
 
     char cpath[512], upath[512], segpath[528];
     snprintf(cpath, sizeof cpath, "%s/%s_pm_r%d.csv", g_dir.c_str(), g_tag.c_str(), idx);
@@ -461,9 +462,11 @@ static void dump_pm(int idx, const std::string& kn, double wall_us) {
     for (auto& m : g_metrics) fprintf(f, ",%s", m.c_str());
     fprintf(f, "\n");
 
-    // Auto-scale CounterDataImage capacity to cover the full launch wall time (since CUPTI
-    // finalizes the post-Stop hardware buffer on the first DecodeData call).
-    size_t est_samples = (size_t)((wall_us * 1000.0) / (double)(g_interval_ns ? g_interval_ns : 1) * 1.6) + 4096;
+    // Auto-scale CounterDataImage capacity to cover the full Start..Stop sampling window
+    // (CUPTI finalizes the post-Stop hardware buffer on the first DecodeData call, B200 32 ns
+    // ticks faster than nominal (~24.5 ns), and CUPTI retains ~1k in-flight tail slots).
+    double eff_us = std::max(wall_us, stop_us) + 500.0;
+    size_t est_samples = (size_t)((eff_us * 1000.0) / (double)(g_interval_ns ? g_interval_ns : 1) * 2.5) + 8192;
     size_t need_samples = std::max(g_chunk, std::min(est_samples, (size_t)524288));
     if (need_samples > g_cdi_max_samples) {
         CUpti_PmSampling_GetCounterDataSize_Params ds = {CUpti_PmSampling_GetCounterDataSize_Params_STRUCT_SIZE};
@@ -686,8 +689,15 @@ extern "C" int InitializeInjection(void) {
     g_save_cdi = atoi(env("ARGUS_SAVE_CDI", "0").c_str()) != 0;
     g_allow_replay = atoi(env("ARGUS_ALLOW_REPLAY", "0").c_str()) != 0;
     g_interval_ns = (uint64_t)atoll(env("ARGUS_INTERVAL_NS", "100").c_str());
-    g_hwbuf = (size_t)atoll(env("ARGUS_HWBUF_MB", "128").c_str()) << 20;
-    g_chunk = (size_t)atoll(env("ARGUS_CHUNK", "16384").c_str());
+    g_hwbuf = (size_t)atoll(env("ARGUS_HWBUF_MB", "256").c_str()) << 20;
+    const char* chunk_env = getenv("ARGUS_CHUNK");
+    if (chunk_env && *chunk_env) {
+        g_chunk = (size_t)atoll(chunk_env);
+    } else {
+        uint64_t iv = g_interval_ns ? g_interval_ns : 1;
+        size_t scale = (size_t)((100 + iv - 1) / iv); // ceil(100 / interval_ns)
+        g_chunk = 16384ull * std::max<size_t>(1, scale);
+    }
 
     CUpti_SubscriberHandle sub;
     if (cuptiSubscribe(&sub, (CUpti_CallbackFunc)on_cb, nullptr) != CUPTI_SUCCESS) return 0;
