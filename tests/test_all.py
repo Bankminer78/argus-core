@@ -1518,6 +1518,57 @@ def test_issue37_sass_ctrl_word_and_multi_interval_pc_roles():
         assert (out_c / "pc_roles.json").exists()
 
 
+def test_issue38_prefer_lts_read_for_l2_star_ratio_at_mc_mode_0():
+    """Issue #38: prefer lts__t_sectors_srcunit_tex_op_read.sum for l2_star_ratio whenever present, even at mc_mode==0."""
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        # 2CTA kernel with mc_mode=0 (no xbar_star in manifest): xbar_rd=1.333x, l2_rd=1.061x
+        p = Path(td) / "cta2_mc0"
+        p.mkdir()
+        _write_u1(p / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [2000, 2000]),      # 128,000 B (1.333x)
+            ("lts__t_sectors_srcunit_tex_op_read.sum", 2, 2, 1.0, [0, 1], [1591, 1592]),   # 101,856 B (1.061x)
+            ("dram__bytes_read.sum", 2, 2, 32.0, [0, 1], [600, 600]),                      # 38,400 B
+        ])
+        (p / "manifest.json").write_text(json.dumps({
+            "floors": {"d_star_bytes": 38400, "l2_star_bytes": 96000, "mc_mode": 0}
+        }))
+        r = argus.open(p, tag="cap")
+        f = r.floors()
+        assert f["l2_star_metric"] == "lts__t_sectors_srcunit_tex_op_read.sum"
+        assert abs(f["l2_star_ratio"] - (101856.0 / 96000.0)) < 1e-9
+        assert abs(f["lts_read_ratio"] - (101856.0 / 96000.0)) < 1e-9
+        assert abs(f["xbar_read_ratio"] - (128000.0 / 96000.0)) < 1e-9
+        # Same for floors('sum') and floors('avg')
+        fs = r.floors("sum")
+        assert fs["l2_star_metric"] == "lts__t_sectors_srcunit_tex_op_read.sum"
+        assert abs(fs["l2_star_ratio"] - (101856.0 / 96000.0)) < 1e-9
+        # Without lts__t_sectors_srcunit_tex_op_read.sum and mc_mode=0, still falls back to xbar_rd
+        p2 = Path(td) / "no_lts_mc0"
+        p2.mkdir()
+        _write_u1(p2 / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [1500, 1500]),  # 96,000 B
+        ])
+        (p2 / "manifest.json").write_text(json.dumps({"floors": {"l2_star_bytes": 96000, "mc_mode": 0}}))
+        f2 = argus.open(p2, tag="cap").floors()
+        assert f2["l2_star_metric"] == "l1tex__m_xbar2l1tex_read_bytes.sum"
+        assert abs(f2["l2_star_ratio"] - 1.0) < 1e-9
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1544,4 +1595,5 @@ if __name__ == "__main__":
     test_issue35_multicast_l2_star_guard_and_nvhbi_peer_l2()
     test_issue36_floors_sum_warm_l2_flush_env_and_manifest_chown()
     test_issue37_sass_ctrl_word_and_multi_interval_pc_roles()
+    test_issue38_prefer_lts_read_for_l2_star_ratio_at_mc_mode_0()
     print("ALL argus-core unit tests PASSED!")

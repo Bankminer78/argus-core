@@ -629,22 +629,15 @@ class Run:
                 out["xbar_read_ratio"] = xbar_rd / l2_star
             if l2_rd is not None:
                 out["lts_read_ratio"] = l2_rd / l2_star
-            if is_multicast:
-                if l2_rd is not None:
-                    out["l2_star_ratio"] = l2_rd / l2_star
-                    out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
-                else:
-                    out["l2_star_ratio"] = None
-                    out["l2_star_metric"] = None
-            elif xbar_star is not None and l2_rd is not None:
+            if l2_rd is not None:
                 out["l2_star_ratio"] = l2_rd / l2_star
                 out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+            elif is_multicast:
+                out["l2_star_ratio"] = None
+                out["l2_star_metric"] = None
             elif xbar_rd is not None:
                 out["l2_star_ratio"] = xbar_rd / l2_star
                 out["l2_star_metric"] = "l1tex__m_xbar2l1tex_read_bytes.sum"
-            elif l2_rd is not None:
-                out["l2_star_ratio"] = l2_rd / l2_star
-                out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
 
     def floors(
         self,
