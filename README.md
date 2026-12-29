@@ -65,7 +65,7 @@ s  = run.samples()              # dict[str, np.ndarray]: exact int64 idx/range/t
 u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum") supports .shape, [launch_idx], np.asarray(...) -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 counts!
 tc_sm = run.per_sm("sm__pipe_tensor_cycles_active.sum")  # canonical (T, 148) float64 per-SM array (auto-normalizes 592-SMSP /4 and 74-TPC -> 148-SM!)
 el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) float64 -> tc_sm / el_sm is direct per-SM Cycle MFU!
-f = run.floors()                                         # 3-floor summary dict for last range (use floors("sum") for multi-launch Fwd+Bwd DAGs, floors("avg", skip=1) / floors("median") for steady-state, or floors(None) / floors_all())
+f = run.floors()                                         # 3-floor summary dict for last range (supports kernel="kmin" exact/substring/regex filter, "sum" for Fwd+Bwd DAGs, "avg"/"median" with skip=1, or None / floors_all())
 # Note: cmfu_slowest_sm uses active_cycles_max_sm (CUPTI-boundary-free end-to-end Cycle MFU), whereas cmfu_elapsed includes CUPTI AutoRange prologue/epilogue idle serialization clocks (cupti_boundary_idle_cycles).
 # Note: l2_warm_entry=True flags warm-L2 entry (dram_read_bytes < 0.5 * d_star_bytes); pass `--flush-l2` to `argus capture` (or call `argus.flush_l2()` before `cudaProfilerStart()`) to scrub L2 (>=2x L2, min 256 MiB) for cold DRAM floor captures.
 run.set_pc_roles({"D": [(0x0250, 0x2140), (0x21d0, 0x4480)], "M": [(0x4750, 0x6040)], "L": [(0x6040, 0x7000)]})  # multi-interval PC-range role mapping (or `--pc-roles regions.json`)

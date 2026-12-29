@@ -1672,6 +1672,108 @@ def test_issue39_xbar_write_rate_and_pc_sass_views():
         assert r3._pc_cache is None and "pc" not in r3._loaded_tables
 
 
+def test_issue40_floors_kernel_filter():
+    """Issue #40: Run.floors() and Run.floors_all() optional kernel= exact/substring/regex filter."""
+    import re as _re
+
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "fx_multi"
+        p.mkdir()
+        # Simulate PyTorch FX capture: ranges 0..1 setup copy kernels, range 2 kmin (warmup), range 3 kmin, range 4 kmin_bwd
+        launches = [
+            {"kind": "range", "range": 0, "kernel": "direct_copy_kernel_cuda", "samples": 1, "wall_us": 5600.0},
+            {"kind": "range", "range": 1, "kernel": "at::native::operator()", "samples": 1, "wall_us": 400.0},
+            {"kind": "range", "range": 2, "kernel": "kmin", "samples": 1, "wall_us": 830.0},
+            {"kind": "range", "range": 3, "kernel": "kmin", "samples": 1, "wall_us": 810.0},
+            {"kind": "range", "range": 4, "kernel": "kmin_bwd", "samples": 1, "wall_us": 900.0},
+        ]
+        (p / "cap_launches.jsonl").write_text("\n".join(json.dumps(x) for x in launches) + "\n")
+        (p / "manifest.json").write_text(json.dumps({"floors": {"d_star_bytes": 10000, "l2_star_bytes": 20000}}))
+        # Per-range counters: setup kernels have huge bogus dram_rd (999999 B), kmin has clean numbers
+        per_range = [
+            (0, 5000, 0, 999999, 1000),      # direct_copy_kernel_cuda
+            (1, 2000, 0, 500000, 1000),      # at::native::operator()
+            (2, 1000, 3800, 6000, 300),      # kmin #0 (tc/4 = 950 -> 95% cmfu, dram=6000, l2=9600)
+            (3, 1000, 3960, 4000, 325),      # kmin #1 (tc/4 = 990 -> 99% cmfu, dram=4000, l2=10400)
+            (4, 1000, 3920, 5000, 400),      # kmin_bwd (tc/4 = 980 -> 98% cmfu, dram=5000, l2=12800)
+        ]
+        for rid, act, tc_raw, dram_rd, lts_rd_sec in per_range:
+            _write_u1(p / f"cap_units_r{rid}.bin", 100 * rid, 100 * rid + 50, [
+                ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [act, act]),
+                ("sm__pipe_tensor_cycles_active.sum", 8, 8, 1.0, list(range(8)), [tc_raw // 4] * 8),
+                ("dram__bytes_read.sum", 2, 2, 1.0, [0, 1], [dram_rd // 2, dram_rd - dram_rd // 2]),
+                ("lts__t_sectors_srcunit_tex_op_read.sum", 2, 2, 1.0, [0, 1], [lts_rd_sec // 2, lts_rd_sec - lts_rd_sec // 2]),
+            ])
+
+        r = argus.open(p, tag="cap")
+
+        # 1) Exact anchored regex isolates only 'kmin' (ranges 2 and 3), excluding setup & kmin_bwd
+        fs_exact = r.floors("sum", kernel="^kmin$")
+        assert fs_exact["range_indices"] == [2, 3]
+        assert fs_exact["num_ranges"] == 2
+        assert fs_exact["kernel"] == "kmin"
+        assert abs(fs_exact["wall_us"] - 1640.0) < 1e-6
+        assert abs(fs_exact["dram_read_bytes"] - 10000.0) < 1e-6
+        assert abs(fs_exact["d_star_ratio"] - 1.0) < 1e-9
+        assert abs(fs_exact["l2_read_bytes"] - 20000.0) < 1e-6
+        assert abs(fs_exact["l2_star_ratio"] - 1.0) < 1e-9
+
+        # 2) Substring filter 'kmin' matches ranges [2, 3, 4] (both kmin & kmin_bwd), excluding PyTorch setup
+        fs_sub = r.floors("sum", kernel="kmin")
+        assert fs_sub["range_indices"] == [2, 3, 4]
+        assert fs_sub["num_ranges"] == 3
+        assert abs(fs_sub["dram_read_bytes"] - 15000.0) < 1e-6
+
+        # 3) Single-range indexing with kernel=: -1 (default), 0, 1, and compiled re.Pattern
+        f_last = r.floors(kernel="^kmin$")
+        assert f_last["range_idx"] == 3 and f_last["kernel"] == "kmin"
+        f_first = r.floors(0, kernel="^kmin$")
+        assert f_first["range_idx"] == 2 and f_first["kernel"] == "kmin"
+        f_neg2 = r.floors(-2, kernel="^kmin$")
+        assert f_neg2["range_idx"] == 2
+        f_pat = r.floors(-1, kernel=_re.compile(r"kmin_bwd$"))
+        assert f_pat["range_idx"] == 4 and f_pat["kernel"] == "kmin_bwd"
+
+        # 4) Literal substring containing regex metacharacters ('operator()') works without crashing
+        f_lit = r.floors(-1, kernel="operator()")
+        assert f_lit["range_idx"] == 1 and f_lit["kernel"] == "at::native::operator()"
+
+        # 5) skip= applies AFTER kernel filtering (drops warmup kmin #0, keeps steady-state kmin #1)
+        f_avg = r.floors("avg", skip=1, kernel="^kmin$")
+        assert f_avg["range_indices"] == [3] and abs(f_avg["dram_read_bytes"] - 4000.0) < 1e-6
+
+        # 6) floors_all(kernel=...) and floors(None, kernel=...)
+        fa = r.floors(None, kernel="^kmin$")
+        assert [x["range_idx"] for x in fa] == [2, 3]
+        assert r.floors_all(kernel="does_not_exist") == []
+
+        # 7) Missing kernel raises informative ValueError with available kernels; OOB index raises IndexError
+        for fn in (lambda: r.floors(-1, kernel="nonexistent"), lambda: r.floors("sum", kernel="nonexistent")):
+            try:
+                fn()
+                raise AssertionError("Expected ValueError for unmatched kernel")
+            except ValueError as exc:
+                assert "direct_copy_kernel_cuda" in str(exc) and "kmin" in str(exc)
+        try:
+            r.floors(5, kernel="^kmin$")
+            raise AssertionError("Expected IndexError for OOB index in filtered kernel ranges")
+        except IndexError:
+            pass
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1700,4 +1802,5 @@ if __name__ == "__main__":
     test_issue37_sass_ctrl_word_and_multi_interval_pc_roles()
     test_issue38_prefer_lts_read_for_l2_star_ratio_at_mc_mode_0()
     test_issue39_xbar_write_rate_and_pc_sass_views()
+    test_issue40_floors_kernel_filter()
     print("ALL argus-core unit tests PASSED!")

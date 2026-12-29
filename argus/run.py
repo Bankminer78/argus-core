@@ -582,11 +582,40 @@ class Run:
             return sorted({int(x) for x in s_all["range"].tolist()})
         return sorted({int(r.get("range", 0)) for r in self.launches() if r.get("kind") in ("range", "pm")})
 
-    def floors_all(self, *, skip: int = 0) -> list[dict[str, Any]]:
-        """Return per-range `floors(rid)` dicts for every captured range (optionally skipping initial warmup ranges)."""
+    @staticmethod
+    def _match_kernel(kernel_name: str, pattern: str | re.Pattern[str]) -> bool:
+        if isinstance(pattern, re.Pattern):
+            return bool(pattern.search(kernel_name))
+        if pattern == kernel_name or pattern in kernel_name:
+            return True
+        try:
+            return bool(re.search(pattern, kernel_name))
+        except re.error:
+            return False
+
+    def _range_kernel_map(self) -> dict[int, str]:
+        out: dict[int, str] = {}
+        for r in self.launches():
+            if r.get("kind") in ("range", "pm") and "range" in r:
+                out[int(r["range"])] = str(r.get("kernel", "") or "")
+        return out
+
+    def _filter_range_ids_by_kernel(self, rids: list[int], kernel: str | re.Pattern[str]) -> list[int]:
+        kmap = self._range_kernel_map()
+        return [rid for rid in rids if rid in kmap and self._match_kernel(kmap[rid], kernel)]
+
+    def floors_all(
+        self,
+        *,
+        skip: int = 0,
+        kernel: str | re.Pattern[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return per-range `floors(rid)` dicts for every captured range (optionally filtered by `kernel` and skipping initial warmup ranges)."""
         rids = self._available_range_ids()
         if not rids:
             raise FileNotFoundError(f"No samples or units data available in {self.dir}")
+        if kernel is not None and kernel != "":
+            rids = self._filter_range_ids_by_kernel(rids, kernel)
         sel = rids[skip:] if skip > 0 else rids
         return [self.floors(rid) for rid in sel]  # type: ignore[misc]
 
@@ -650,20 +679,25 @@ class Run:
         *,
         launch: int | None = None,
         skip: int = 0,
+        kernel: str | re.Pattern[str] | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Return a normalized 3-floor summary dict (or list of dicts when `range_idx=None`).
 
         Args:
             range_idx:
-                - `int` (default `-1` = last launch): single captured range ID (negative indices index available ranges).
-                - `"avg"` / `"mean"` or `"median"`: aggregate across all captured ranges (after `skip` warmup ranges).
+                - `int` (default `-1` = last launch): single captured range ID (negative indices index available ranges;
+                  when `kernel` is set, indexes into the filtered list of matching launches).
+                - `"avg"` / `"mean"` or `"median"`: aggregate across all matching ranges (after `skip` warmup ranges).
                 - `"sum"`: sum additive counters (`wall_us`, `dram_*_bytes`, `xbar_read_bytes`, `l2_*_bytes`,
-                  `tc_cycles_sm_sum`, `active_cycles_sm_sum`, `active_cycles_max_sm`, ...) across all ranges after
-                  `skip` and recompute cycle-weighted `cmfu_*`, `skew`, `d_star_ratio`, `l2_star_ratio`, and
+                  `tc_cycles_sm_sum`, `active_cycles_sm_sum`, `active_cycles_max_sm`, ...) across all matching ranges
+                  after `skip` and recompute cycle-weighted `cmfu_*`, `skew`, `d_star_ratio`, `l2_star_ratio`, and
                   `l2_warm_entry` against the step manifest (for multi-launch heterogeneous DAGs such as Fwd+Bwd).
-                - `None`: return `list[dict]` across all captured ranges (equivalent to `floors_all(skip=skip)`).
+                - `None`: return `list[dict]` across all matching ranges (equivalent to `floors_all(skip=skip, kernel=kernel)`).
             launch: Explicit range index alias for `range_idx`.
             skip: Number of initial warmup ranges to drop when aggregating (`"avg"`/`"median"`/`"sum"`) or listing (`None`).
+            kernel: Optional kernel name filter (exact string, substring, regex string, or compiled `re.Pattern`)
+                matched against `launches.kernel` (e.g., `r.floors("sum", kernel="kmin")` or `r.floors(-1, kernel="kmin")`
+                to isolate the target kernel in multi-kernel PyTorch / FX captures).
 
         Cycle MFU notes (CUPTI AutoRange boundary on fast kernels):
             - `cmfu_slowest_sm = tc_cycles_sm_sum / (num_sms * active_cycles_max_sm)` uses `sm__cycles_active.sum`
@@ -677,14 +711,20 @@ class Run:
               `--flush-l2` or `argus.flush_l2()` before `cudaProfilerStart()` for cold DRAM floors).
         """
         if launch is None and range_idx is None:
-            return self.floors_all(skip=skip)
+            return self.floors_all(skip=skip, kernel=kernel)
 
         if launch is None and isinstance(range_idx, str):
             mode = range_idx.lower().strip()
             if mode not in ("avg", "mean", "median", "sum"):
                 raise ValueError(f"Unknown range_idx aggregation {range_idx!r}; expected int, None, 'avg', 'mean', 'median', or 'sum'")
-            rows = self.floors_all(skip=skip)
+            rows = self.floors_all(skip=skip, kernel=kernel)
             if not rows:
+                if kernel is not None and kernel != "":
+                    avail = sorted({k for k in self._range_kernel_map().values() if k})
+                    raise ValueError(
+                        f"No ranges matching kernel={kernel!r} after skip={skip} in {self.dir}; "
+                        f"available kernels: {avail}"
+                    )
                 raise ValueError(f"No ranges remaining after skip={skip} in {self.dir}")
             kernels = [r["kernel"] for r in rows if "kernel" in r]
             if mode == "sum":
@@ -831,7 +871,21 @@ class Run:
         rids = self._available_range_ids()
         if not rids:
             raise FileNotFoundError(f"No samples or units data available in {self.dir}")
-        if idx < 0:
+        if kernel is not None and kernel != "":
+            matched = self._filter_range_ids_by_kernel(rids, kernel)
+            if not matched:
+                avail = sorted({k for k in self._range_kernel_map().values() if k})
+                raise ValueError(
+                    f"No ranges matching kernel={kernel!r} in {self.dir}; available kernels: {avail}"
+                )
+            if -len(matched) <= idx < len(matched):
+                rid = matched[idx]
+            else:
+                raise IndexError(
+                    f"Index {idx} out of range for {len(matched)} launch(es) matching kernel={kernel!r} "
+                    f"in {self.dir}; matched range_idx={matched}"
+                )
+        elif idx < 0:
             rid = rids[idx]
         elif idx in rids:
             rid = idx
@@ -1025,9 +1079,11 @@ class Run:
         if isinstance(raw_f, dict):
             mf = raw_f
         elif isinstance(raw_f, list) and raw_f:
-            matched = next((r for r in raw_f if isinstance(r, dict) and r.get("range_idx") == rid), None)
-            if matched is not None:
-                mf = matched
+            matched_mf = next((r for r in raw_f if isinstance(r, dict) and r.get("range_idx") == rid), None)
+            if matched_mf is None and out.get("kernel"):
+                matched_mf = next((r for r in raw_f if isinstance(r, dict) and r.get("kernel") == out["kernel"]), None)
+            if matched_mf is not None:
+                mf = matched_mf
             else:
                 cand = raw_f[idx] if (-len(raw_f) <= idx < len(raw_f)) else raw_f[0]
                 if isinstance(cand, dict):
