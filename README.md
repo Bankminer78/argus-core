@@ -59,6 +59,9 @@ run.schema()                    # {table_name: [col_names...]} instant SQLite sc
 pc = run.pc()                   # structured numpy array: sm_id, slot, die, gpc, tpc, warp (hw slot), seq, pc_offset, stall_key, not_issued
 s  = run.samples()              # dict[str, np.ndarray]: exact int64 idx/range/t_start_ns/t_end_ns + float64 metrics (stacks multi-launch r0..rN-1!)
 u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum") supports .shape, [launch_idx], np.asarray(...) -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 counts!
+tc_sm = run.per_sm("sm__pipe_tensor_cycles_active.sum")  # canonical (T, 148) float64 per-SM array (auto-normalizes 592-SMSP /4 and 74-TPC -> 148-SM!)
+el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) float64 -> tc_sm / el_sm is direct per-SM Cycle MFU!
+run.label_roles({"Role_D": (0x0250, 0x4600), "Role_M": (0x4600, 0x5600), "Role_L": (0x6400, 0x6c00)})  # programmatic PC-interval role labeling for pc.role / pc_agg.role
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
 # Arbitrary SQL over lazy-loaded tables:

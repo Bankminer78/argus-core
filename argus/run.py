@@ -92,6 +92,7 @@ class Run:
             self.tag = cand
         self._pc_cache: tuple[np.ndarray, dict, dict[int, str]] | None = None
         self._sass_cache: list[dict[str, Any]] | None = None
+        self._roles_override: list[dict[str, Any]] | None = None
         self._units_cache: dict[Path, UnitSeries] = {}
         self._db: sqlite3.Connection | None = None
         self._loaded_tables: set[str] = set()
@@ -315,6 +316,87 @@ class Run:
             return series[metric]
         return series
 
+    def per_sm(self, metric: str, range_idx: int | None = None, *, launch: int | None = None) -> np.ndarray:
+        """Return a canonical `(T, N_sm)` float64 per-SM array (e.g. `(T, 148)` on B200) for any SM-hierarchy metric.
+
+        Automatically normalizes across physical unit domains using exact LOPDATA `valid_slots`:
+        - `sm` / `l1tex` (`N_sm` units): returned as `(T, N_sm)` float64.
+        - `smsp` (`4 * N_sm` units, e.g. `sm__pipe_tensor_cycles_active.sum` with 592 SMSPs):
+          sums each SM's 4 SMSP slots (`smsp_slot // 4 == sm_slot`) and divides by `per_sm_divisor` (`4.0`).
+        - `tpc` (`N_sm // 2` units, e.g. `sm__cycles_elapsed.sum` with 74 TPCs, `scale=2.0`):
+          broadcasts each TPC to its 2 SMs (`sm_slot // 2 == tpc_slot`) divided by `2.0`, preserving
+          exact per-SM cycles and exact total sum (`per_sm.sum(axis=1) == units.values.sum(axis=1)`).
+        """
+        u = self.units(range_idx=range_idx, launch=launch)
+        if u is None:
+            raise KeyError(f"No units data available in {self.dir} for metric {metric!r}")
+        c = u[metric]
+        vals = np.asarray(c.values, dtype=np.float64)
+        dom = c.unit_domain
+        if dom in ("sm", "l1tex"):
+            return vals
+        if dom not in ("smsp", "tpc"):
+            raise ValueError(
+                f"Metric {c.metric!r} has unit_domain={dom!r} (not sm/l1tex/smsp/tpc); use run.units({metric!r}) directly"
+            )
+
+        # Find canonical physical SM slot ordering from an sm/l1tex counter in the same series when available
+        ref_sm = next((x for x in u.counters if x.unit_domain in ("sm", "l1tex") and len(x.valid_slots) > 0), None)
+        T, U = vals.shape
+        if dom == "smsp":
+            div = float(c.per_sm_divisor) if c.per_sm_divisor > 0 else 4.0
+            if ref_sm is not None and len(c.valid_slots) == U:
+                sm_slots = ref_sm.valid_slots
+                slot_to_idx = {int(s): i for i, s in enumerate(sm_slots.tolist())}
+                parent = [slot_to_idx.get(int(sl) // 4, -1) for sl in c.valid_slots.tolist()]
+                if all(p >= 0 for p in parent):
+                    out = np.zeros((T, len(sm_slots)), dtype=np.float64)
+                    np.add.at(out, (slice(None), np.asarray(parent, dtype=np.intp)), vals)
+                    return out / div
+            if U % 4 == 0:
+                return vals.reshape(T, U // 4, 4).sum(axis=-1) / div
+            raise ValueError(f"Cannot reduce {U} SMSP units for {c.metric!r} into per-SM shape")
+
+        # dom == "tpc"
+        if ref_sm is not None and len(c.valid_slots) == U:
+            tpc_slot_to_idx = {int(s): i for i, s in enumerate(c.valid_slots.tolist())}
+            src = [tpc_slot_to_idx.get(int(sl) // 2, -1) for sl in ref_sm.valid_slots.tolist()]
+            if all(i >= 0 for i in src):
+                return vals[:, np.asarray(src, dtype=np.intp)] / 2.0
+        return np.repeat(vals / 2.0, 2, axis=1)
+
+    def label_roles(self, roles: dict[str, tuple[Any, ...]] | list[dict[str, Any]]) -> "Run":
+        """Register PC-offset role intervals programmatically to populate `pc.role`, `pc_agg.role`, and `roles` table.
+
+        Accepts either:
+        - `dict[str, (pc_start, pc_end)]` (or 3-tuple `(pc_start, pc_end, func)`), e.g.:
+          `r.label_roles({'Role_D': (0x0250, 0x4600), 'Role_M': (0x4600, 0x5600), 'Role_L': (0x6400, 0x6c00)})`
+        - `list[dict]` matching manifest format: `[{"name": ..., "pc_start": ..., "pc_end": ...[, "func": ...]}]`
+        """
+        norm: list[dict[str, Any]] = []
+        if isinstance(roles, dict):
+            for name, bounds in roles.items():
+                if not isinstance(bounds, (tuple, list)) or len(bounds) < 2:
+                    raise ValueError(f"Role {name!r} bounds must be (pc_start, pc_end[, func]), got {bounds!r}")
+                item: dict[str, Any] = {"name": str(name), "pc_start": bounds[0], "pc_end": bounds[1]}
+                if len(bounds) >= 3 and bounds[2]:
+                    item["func"] = str(bounds[2])
+                norm.append(item)
+        elif isinstance(roles, list):
+            for item in roles:
+                if not isinstance(item, dict) or "pc_start" not in item or "pc_end" not in item:
+                    raise ValueError(f"Each role dict must contain 'pc_start' and 'pc_end', got {item!r}")
+                norm.append(dict(item))
+        else:
+            raise TypeError(f"roles must be dict or list[dict], got {type(roles).__name__}")
+        self._roles_override = norm
+        if self._db is not None:
+            for tbl in ("pc", "pc_agg", "roles"):
+                if tbl in self._loaded_tables:
+                    self._db.execute(f"DROP TABLE IF EXISTS {tbl}")
+                    self._loaded_tables.discard(tbl)
+        return self
+
     def sass(self) -> list[dict[str, Any]]:
         if self._sass_cache is not None:
             return self._sass_cache
@@ -409,10 +491,16 @@ class Run:
                 def_fn = next(iter(uniq))
         return off_to_fn, def_fn
 
-    def _role_ranges(self) -> list[tuple[str, int, int, str, bool]]:
-        """Parse optional `manifest['roles']` PC ranges into (name, pc_start, pc_end, func, inclusive_end)."""
+    def _raw_roles(self) -> list[dict[str, Any]]:
+        if self._roles_override is not None:
+            return self._roles_override
         raw = self.manifest().get("roles", [])
-        if not isinstance(raw, list) or not raw:
+        return raw if isinstance(raw, list) else []
+
+    def _role_ranges(self) -> list[tuple[str, int, int, str, bool]]:
+        """Parse `label_roles(...)` or `manifest['roles']` PC ranges into (name, pc_start, pc_end, func, inclusive_end)."""
+        raw = self._raw_roles()
+        if not raw:
             return []
         parsed: list[tuple[str, int, int, str]] = []
         for r in raw:
@@ -658,10 +746,10 @@ class Run:
                 f_rows = [raw_f] if isinstance(raw_f, dict) else (list(raw_f) if isinstance(raw_f, list) else [])
                 self._create_dynamic_table(con, "floors", f_rows, base_cols=[])
         elif name == "roles":
-            man = self.manifest()
-            if "roles" in man and isinstance(man["roles"], list):
+            raw_roles = self._raw_roles()
+            if raw_roles:
                 self._create_dynamic_table(
-                    con, "roles", man["roles"],
+                    con, "roles", raw_roles,
                     base_cols=[("name", "TEXT"), ("pc_start", "INT"), ("pc_end", "INT"), ("func", "TEXT")],
                     hex_int_cols={"pc_start", "pc_end"},
                 )
@@ -795,13 +883,14 @@ class Run:
                 cols = self._infer_dynamic_cols(f_rows, [])
                 if cols:
                     out["floors"] = [c for c, _ in cols]
-            if "roles" in man and isinstance(man["roles"], list):
-                cols = self._infer_dynamic_cols(
-                    man["roles"],
-                    [("name", "TEXT"), ("pc_start", "INT"), ("pc_end", "INT"), ("func", "TEXT")],
-                )
-                if cols:
-                    out["roles"] = [c for c, _ in cols]
+        raw_roles = self._raw_roles()
+        if raw_roles:
+            cols = self._infer_dynamic_cols(
+                raw_roles,
+                [("name", "TEXT"), ("pc_start", "INT"), ("pc_end", "INT"), ("func", "TEXT")],
+            )
+            if cols:
+                out["roles"] = [c for c, _ in cols]
         return out
 
     _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors", "roles")

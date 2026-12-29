@@ -866,6 +866,95 @@ def test_issue28_truncated_elf_st_size_cupti_prefix():
     assert got_no_rows == true_base, f"Without sass_rows: expected 0x{true_base:x}, got 0x{got_no_rows:x}"
 
 
+def test_issues_29_30_label_roles_and_per_sm():
+    """Issues #29 & #30: Run.label_roles() programmatic PC-range role labeling + Run.per_sm() domain normalization."""
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "i29_30"
+        p.mkdir()
+        # --- Issue #29: label_roles() dict & list forms + SQL invalidation after initial query ---
+        base = 0x7F0000100000
+        pkts = (
+            _make_pma_pkt(1064, _enc_sm100(base + 0x0500, 8, 1, 1) + _enc_sm100(base + 0x4800, 2, 1, 1))
+            + _make_pma_pkt(1064, _enc_sm100(base + 0x6600, 2, 1, 1))
+        )
+        (p / "cap_pma.bin").write_bytes(pkts)
+        (p / "cap_pc_r0.csv").write_text(
+            "pc_offset,reason,samples,crc,func\n"
+            f"{0x0500},long_scoreboard,1,1,kmin\n"
+            f"{0x4800},barrier,1,1,kmin\n"
+            f"{0x6600},barrier,1,1,kmin\n"
+        )
+        (p / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin", "samples": 3}) + "\n")
+
+        r = argus.open(p, tag="cap")
+        # Query BEFORE label_roles -> roles are empty
+        assert all(row["role"] == "" for row in r.sql("SELECT role FROM pc_agg"))
+        # Apply programmatic PC-range role labeling -> invalidates pc/pc_agg/roles and populates cleanly
+        r.label_roles({"Role_D": (0x0250, 0x4600), "Role_M": (0x4600, 0x5600), "Role_L": (0x6400, 0x6C00)})
+        agg_roles = r.sql("SELECT role, SUM(samples) n FROM pc_agg GROUP BY role ORDER BY role")
+        assert agg_roles == [{"role": "Role_D", "n": 1}, {"role": "Role_L", "n": 1}, {"role": "Role_M", "n": 1}]
+        assert r.sql("SELECT role, COUNT(*) n FROM pc GROUP BY role ORDER BY role") == agg_roles
+        assert len(r.sql("SELECT name, pc_start, pc_end FROM roles")) == 3
+        assert "roles" in r.schema()
+
+        # --- Issue #30: Run.per_sm() normalizing 592-SMSP (/4), 74-TPC (scale=2.0 -> /2 broadcast), and 148-SM ---
+        # Use floorswept slots (e.g. TPC slot 11 missing -> SM slots 22,23 missing -> SMSP slots 88..91 missing!)
+        tpc_slots = np.array([s for s in range(80) if s not in (11, 25, 33, 44, 55, 66)], dtype=np.uint16)  # 74 TPCs
+        sm_slots = np.array([2 * t + k for t in tpc_slots for k in (0, 1)], dtype=np.uint16)               # 148 SMs
+        smsp_slots = np.array([4 * s + k for s in sm_slots for k in range(4)], dtype=np.uint16)            # 592 SMSPs
+        dram_slots = np.arange(64, dtype=np.uint16)
+
+        # Create 2 launches with distinct per-SM activity (SM 68 active = 9900 cycles, others = 0; elapsed = 10000)
+        for ri in (0, 1):
+            mult = ri + 1
+            buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, 4))
+            # Counter 0: sm__cycles_elapsed.sum (74 TPCs, scale=2.0)
+            m0 = b"sm__cycles_elapsed.sum"
+            buf += struct.pack("<QHHHHd", 10, 74, 80, 74, len(m0), 2.0) + m0 + tpc_slots.tobytes()
+            # Counter 1: sm__cycles_active.sum (148 SMs, scale=1.0)
+            m1 = b"sm__cycles_active.sum"
+            buf += struct.pack("<QHHHHd", 11, 148, 160, 148, len(m1), 1.0) + m1 + sm_slots.tobytes()
+            # Counter 2: sm__pipe_tensor_cycles_active.sum (592 SMSPs, scale=1.0)
+            m2 = b"sm__pipe_tensor_cycles_active.sum"
+            buf += struct.pack("<QHHHHd", 12, 592, 640, 592, len(m2), 1.0) + m2 + smsp_slots.tobytes()
+            # Counter 3: dram__bytes_read.sum (64 DRAMs, scale=32.0)
+            m3 = b"dram__bytes_read.sum"
+            buf += struct.pack("<QHHHHd", 13, 64, 64, 64, len(m3), 32.0) + m3 + dram_slots.tobytes()
+            # Timestamps
+            buf += struct.pack("<qq", 100 * mult, 200 * mult)
+            # Segment values
+            el_raw = np.full(74, 10000 * mult, dtype=np.uint64)
+            ac_raw = np.full(148, 10000 * mult, dtype=np.uint64)
+            tc_raw = np.zeros(592, dtype=np.uint64)
+            tc_raw[4 * 68 : 4 * 68 + 4] = 9900 * mult  # SM 68 at 99% cMFU!
+            dr_raw = np.full(64, 10, dtype=np.uint64)
+            for rv in (el_raw, ac_raw, tc_raw, dr_raw):
+                buf += struct.pack("<QQ", len(rv), int(rv.sum())) + rv.tobytes()
+            (p / f"cap_units_r{ri}.bin").write_bytes(bytes(buf))
+
+        r2 = argus.open(p, tag="cap")
+        el_sm = r2.per_sm("sm__cycles_elapsed.sum")
+        ac_sm = r2.per_sm("sm__cycles_active.sum")
+        tc_sm = r2.per_sm("sm__pipe_tensor_cycles_active.sum")
+        assert el_sm.shape == (2, 148) and ac_sm.shape == (2, 148) and tc_sm.shape == (2, 148)
+        assert el_sm.dtype == np.float64 and ac_sm.dtype == np.float64 and tc_sm.dtype == np.float64
+        # Exact total conservation for TPC elapsed
+        assert np.allclose(el_sm.sum(axis=1), r2.units("sm__cycles_elapsed.sum").values.sum(axis=1))
+        # Exact elementwise per-SM Cycle MFU on SM 68 == 0.99 (NOT 3.96!)
+        cmfu = tc_sm / el_sm
+        assert abs(float(cmfu[0, 68]) - 0.99) < 1e-9 and abs(float(cmfu[1, 68]) - 0.99) < 1e-9
+        assert float(cmfu[0, 0]) == 0.0
+        # Single-launch selection works
+        assert r2.per_sm("sm__pipe_tensor_cycles_active.sum", launch=1).shape == (1, 148)
+        assert float(r2.per_sm("sm__pipe_tensor_cycles_active.sum", launch=1)[0, 68]) == 19800.0
+        # Non-SM domain raises clear ValueError
+        try:
+            r2.per_sm("dram__bytes_read.sum")
+            assert False, "Expected ValueError for dram domain"
+        except ValueError as exc:
+            assert "dram" in str(exc)
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -885,4 +974,5 @@ if __name__ == "__main__":
     test_issue24_lazy_sass_auto_teardown_and_chown()
     test_issues_25_27_pc_base_prologue_and_schema_and_unit_array()
     test_issue28_truncated_elf_st_size_cupti_prefix()
+    test_issues_29_30_label_roles_and_per_sm()
     print("ALL argus-core unit tests PASSED!")
