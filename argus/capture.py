@@ -226,6 +226,21 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
 
     meta = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
     (out_dir / "argus_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    # When invoked via sudo, hand ownership of out_dir and its files back to SUDO_UID:SUDO_GID
+    # so non-root post-processing scripts can freely write into out_dir.
+    if os.geteuid() == 0 and "SUDO_UID" in os.environ and "SUDO_GID" in os.environ:
+        try:
+            uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+            os.chown(out_dir, uid, gid)
+            for p in out_dir.rglob("*"):
+                try:
+                    os.chown(p, uid, gid)
+                except OSError:
+                    pass
+        except (ValueError, OSError):
+            pass
+
     return out_dir
 
 

@@ -1,6 +1,7 @@
 """Minimal agent-first Run interface: raw arrays, UnitSight per-unit tensors, manifest, and SQL."""
 from __future__ import annotations
 import csv
+import itertools
 import json
 import re
 import sqlite3
@@ -74,6 +75,7 @@ class Run:
             self.tag = cand
         self._pc_cache: tuple[np.ndarray, dict, dict[int, str]] | None = None
         self._db: sqlite3.Connection | None = None
+        self._loaded_tables: set[str] = set()
 
     def launches(self) -> list[dict[str, Any]]:
         lf = self.dir / f"{self.tag}_launches.jsonl"
@@ -166,99 +168,159 @@ class Run:
             "has_manifest": (self.dir / "manifest.json").exists(),
         }
 
-    def _build_db(self) -> sqlite3.Connection:
-        if self._db is not None:
-            return self._db
-        con = sqlite3.connect(":memory:")
-        con.row_factory = sqlite3.Row
-
-        # launches
-        con.execute("CREATE TABLE launches(kind TEXT, range_idx INT, kernel TEXT, samples INT, wall_us REAL)")
-        con.executemany(
-            "INSERT INTO launches VALUES (?,?,?,?,?)",
-            [(r.get("kind",""), r.get("range",0), r.get("kernel",""), r.get("samples",0), r.get("wall_us",0.0)) for r in self.launches()],
-        )
-
-        # pc (include func from pc_r*.csv or launches so joins key cleanly on (func, pc_offset))
-        pc = self.pc()
-        km = self.stall_keymap()
-        off_to_fn: dict[int, str] = {}
-        for cf in sorted(self.dir.glob(f"{self.tag}_pc_r*.csv")):
-            with cf.open(newline="") as f:
-                for row in csv.DictReader(f):
-                    fn = row.get("func", "")
-                    if fn and fn != "?":
-                        off_to_fn.setdefault(int(row["pc_offset"]), fn)
-        def_fn = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
-        con.execute("CREATE TABLE pc(sm_id INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT)")
-        if len(pc):
-            con.executemany(
-                "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                [(int(r["sm_id"]), int(r["unit"]), int(r["gpc"]), int(r["tpc"]), int(r["seq"]), int(r["pkt_idx"]),
-                  int(r["pc"]), int(r["pc_offset"]), int(r["warp"]), int(r["smsp"]), int(r["stall_key"]),
-                  km.get(int(r["stall_key"]), f"k{int(r['stall_key'])}"), int(r["not_issued"]),
-                  off_to_fn.get(int(r["pc_offset"]), def_fn)) for r in pc],
-            )
-
-        # samples
-        s = self.samples()
-        if s:
-            cols = list(s.keys())
-            safe = [re.sub(r"[^A-Za-z0-9_]", "_", c) for c in cols]
-            col_ddl = ", ".join(f'"{sc}" {"INT" if c in ("idx","t_start_ns","t_end_ns") else "REAL"}' for c, sc in zip(cols, safe))
-            con.execute(f"CREATE TABLE samples({col_ddl})")
-            n = len(s[cols[0]])
-            ph = ",".join("?" * len(cols))
-            con.executemany(f"INSERT INTO samples VALUES ({ph})",
-                            [tuple(int(s[c][i]) if c in ("idx","t_start_ns","t_end_ns") else float(s[c][i]) for c in cols) for i in range(n)])
-
-        # units_meta + units (sparse nonzero or full per-unit rows)
-        u = self.units()
-        con.execute("CREATE TABLE units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, scale REAL, exact INT)")
-        con.execute("CREATE TABLE units(seg INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, raw_val INT, val REAL)")
+    def _is_dual_die(self, u: UnitSeries | None) -> bool:
+        if self.topology().get("dies", 1) == 2:
+            return True
         if u:
-            for ci, c in enumerate(u.counters):
-                con.execute("INSERT INTO units_meta VALUES (?,?,?,?,?,?)",
-                            (ci, c.metric, c.num_units, c.max_recs, c.scale, int(c.exact)))
-                T, U = c.values.shape
-                rows = []
-                for si in range(T):
-                    ts, te = int(u.t_start_ns[si]), int(u.t_end_ns[si])
-                    vrow = c.values[si]
-                    for ui in range(U):
-                        rv = int(vrow[ui])
-                        if T <= 8 or rv != 0:  # full for small ranges; sparse nonzero for long waveforms
-                            rows.append((si, ts, te, ci, c.metric, ui, int(c.valid_slots[ui]), rv, rv * c.scale))
-                con.executemany("INSERT INTO units VALUES (?,?,?,?,?,?,?,?,?)", rows)
+            for c in u.counters:
+                if c.max_recs in (160, 192, 640) or c.num_units in (148, 184, 592):
+                    return True
+        return False
 
-        # sass
-        con.execute("CREATE TABLE sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
-        con.executemany("INSERT INTO sass VALUES (?,?,?,?,?)",
-                        [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"]) for r in self.sass()])
+    @staticmethod
+    def _unit_dies(c: Any, ui: np.ndarray, slots: np.ndarray, dual_die: bool) -> np.ndarray:
+        if not dual_die or len(ui) == 0:
+            return np.zeros(len(ui), dtype=np.int8)
+        m = c.metric.lower()
+        if "lts__" in m or c.num_units == 184 or c.max_recs == 192:
+            return (ui >= (c.num_units // 2)).astype(np.int8)
+        if "dram__" in m or "fbpa__" in m or c.num_units == 64:
+            return (ui >= (c.num_units // 2)).astype(np.int8)
+        if c.max_recs in (80, 160, 640):
+            return (slots >= (c.max_recs // 2)).astype(np.int8)
+        return np.zeros(len(ui), dtype=np.int8)
 
-        # Optional generic manifest (ops, tensors, symbols)
-        man = self.manifest()
-        if "ops" in man:
-            con.execute("CREATE TABLE ops(id TEXT, name TEXT, kind TEXT, t_start_ns INT, t_end_ns INT, pc_start INT, pc_end INT)")
-            con.executemany("INSERT INTO ops VALUES (?,?,?,?,?,?,?)", [
-                (str(o.get("id", i)), o.get("name", ""), o.get("kind", ""),
-                 o.get("t_start_ns"), o.get("t_end_ns"), o.get("pc_start"), o.get("pc_end"))
-                for i, o in enumerate(man["ops"])
-            ])
-        if "tensors" in man:
-            con.execute("CREATE TABLE tensors(name TEXT, addr INT, size_bytes INT, role TEXT)")
-            con.executemany("INSERT INTO tensors VALUES (?,?,?,?)", [
-                (t.get("name", ""), int(t.get("addr", 0), 0) if isinstance(t.get("addr"), str) else int(t.get("addr", 0)),
-                 int(t.get("size_bytes", 0)), t.get("role", ""))
-                for t in man["tensors"]
-            ])
+    def _load_table(self, con: sqlite3.Connection, name: str) -> None:
+        if name in self._loaded_tables:
+            return
+        self._loaded_tables.add(name)
 
-        self._db = con
-        return con
+        if name == "launches":
+            con.execute("CREATE TABLE launches(kind TEXT, range_idx INT, kernel TEXT, samples INT, wall_us REAL)")
+            con.executemany(
+                "INSERT INTO launches VALUES (?,?,?,?,?)",
+                [(r.get("kind",""), r.get("range",0), r.get("kernel",""), r.get("samples",0), r.get("wall_us",0.0)) for r in self.launches()],
+            )
+        elif name == "pc":
+            pc = self.pc()
+            km = self.stall_keymap()
+            off_to_fn: dict[int, str] = {}
+            for cf in sorted(self.dir.glob(f"{self.tag}_pc_r*.csv")):
+                with cf.open(newline="") as f:
+                    for row in csv.DictReader(f):
+                        fn = row.get("func", "")
+                        if fn and fn != "?":
+                            off_to_fn.setdefault(int(row["pc_offset"]), fn)
+            def_fn = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+            con.execute(
+                "CREATE TABLE pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, "
+                "pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT)"
+            )
+            if len(pc):
+                sk_list = pc["stall_key"].tolist()
+                off_list = pc["pc_offset"].tolist()
+                stalls = [km.get(k, f"k{k}") for k in sk_list]
+                funcs = [off_to_fn.get(o, def_fn) for o in off_list]
+                con.executemany(
+                    "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    zip(
+                        pc["sm_id"].tolist(), pc["slot"].tolist(), pc["die"].tolist(), pc["unit"].tolist(),
+                        pc["gpc"].tolist(), pc["tpc"].tolist(), pc["seq"].tolist(), pc["pkt_idx"].tolist(),
+                        pc["pc"].tolist(), off_list, pc["warp"].tolist(), pc["smsp"].tolist(),
+                        sk_list, stalls, pc["not_issued"].tolist(), funcs,
+                    ),
+                )
+        elif name == "samples":
+            s = self.samples()
+            if s:
+                cols = list(s.keys())
+                safe = [re.sub(r"[^A-Za-z0-9_]", "_", c) for c in cols]
+                col_ddl = ", ".join(f'"{sc}" {"INT" if c in ("idx","t_start_ns","t_end_ns") else "REAL"}' for c, sc in zip(cols, safe))
+                con.execute(f"CREATE TABLE samples({col_ddl})")
+                ph = ",".join("?" * len(cols))
+                col_lists = [s[c].tolist() for c in cols]
+                con.executemany(f"INSERT INTO samples VALUES ({ph})", zip(*col_lists))
+        elif name == "units_meta":
+            u = self.units()
+            dies = 2 if self._is_dual_die(u) else 1
+            con.execute("CREATE TABLE units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, scale REAL, exact INT, dies INT)")
+            if u:
+                con.executemany(
+                    "INSERT INTO units_meta VALUES (?,?,?,?,?,?,?)",
+                    [(ci, c.metric, c.num_units, c.max_recs, c.scale, int(c.exact), dies) for ci, c in enumerate(u.counters)],
+                )
+        elif name == "units":
+            u = self.units()
+            dual_die = self._is_dual_die(u)
+            con.execute("CREATE TABLE units(seg INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)")
+            if u:
+                for ci, c in enumerate(u.counters):
+                    T, U = c.values.shape
+                    if T == 0 or U == 0:
+                        continue
+                    if T <= 8:
+                        si, ui = np.meshgrid(np.arange(T, dtype=np.int64), np.arange(U, dtype=np.int64), indexing="ij")
+                        si, ui = si.ravel(), ui.ravel()
+                    else:
+                        si, ui = np.nonzero(c.values)
+                    if len(si) == 0:
+                        continue
+                    ts = u.t_start_ns[si].tolist()
+                    te = u.t_end_ns[si].tolist()
+                    slots = c.valid_slots[ui]
+                    dies = self._unit_dies(c, ui, slots, dual_die)
+                    rv = c.values[si, ui]
+                    val = (rv.astype(np.float64) * c.scale).tolist()
+                    con.executemany(
+                        "INSERT INTO units VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        zip(
+                            si.tolist(), ts, te, itertools.repeat(ci), itertools.repeat(c.metric),
+                            ui.tolist(), slots.tolist(), dies.tolist(), rv.tolist(), val,
+                        ),
+                    )
+        elif name == "sass":
+            con.execute("CREATE TABLE sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
+            con.executemany("INSERT INTO sass VALUES (?,?,?,?,?)",
+                            [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"]) for r in self.sass()])
+        elif name == "ops":
+            man = self.manifest()
+            if "ops" in man:
+                con.execute("CREATE TABLE ops(id TEXT, name TEXT, kind TEXT, t_start_ns INT, t_end_ns INT, pc_start INT, pc_end INT)")
+                con.executemany("INSERT INTO ops VALUES (?,?,?,?,?,?,?)", [
+                    (str(o.get("id", i)), o.get("name", ""), o.get("kind", ""),
+                     o.get("t_start_ns"), o.get("t_end_ns"), o.get("pc_start"), o.get("pc_end"))
+                    for i, o in enumerate(man["ops"])
+                ])
+        elif name == "tensors":
+            man = self.manifest()
+            if "tensors" in man:
+                con.execute("CREATE TABLE tensors(name TEXT, addr INT, size_bytes INT, role TEXT)")
+                con.executemany("INSERT INTO tensors VALUES (?,?,?,?)", [
+                    (t.get("name", ""), int(t.get("addr", 0), 0) if isinstance(t.get("addr"), str) else int(t.get("addr", 0)),
+                     int(t.get("size_bytes", 0)), t.get("role", ""))
+                    for t in man["tensors"]
+                ])
+
+    _ALL_TABLES = ("launches", "pc", "samples", "units_meta", "units", "sass", "ops", "tensors")
+
+    def _build_db(self, tables: set[str] | None = None) -> sqlite3.Connection:
+        if self._db is None:
+            self._db = sqlite3.connect(":memory:")
+            self._db.row_factory = sqlite3.Row
+        want = self._ALL_TABLES if tables is None else [t for t in self._ALL_TABLES if t in tables]
+        for t in want:
+            self._load_table(self._db, t)
+        return self._db
 
     def sql(self, query: str) -> list[dict[str, Any]]:
-        """Run any SQL query over pc, samples, units, units_meta, sass, launches, ops, tensors."""
-        cur = self._build_db().execute(query)
+        """Run any SQL query over pc, samples, units, units_meta, sass, launches, ops, tensors (lazy-loaded)."""
+        ql = query.lower()
+        if "sqlite_master" in ql or "sqlite_schema" in ql:
+            con = self._build_db(None)
+        else:
+            toks = set(re.findall(r"[a-z_][a-z0-9_]*", ql))
+            con = self._build_db(toks & set(self._ALL_TABLES))
+        cur = con.execute(query)
         return [dict(r) for r in cur.fetchall()]
 
     def export_npz(self, path: str | Path) -> Path:

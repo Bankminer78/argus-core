@@ -28,6 +28,8 @@ KEYMAPS = {"sm_90": SM90_KEYMAP, "sm_100": SM100_KEYMAP, "sm_120": SM100_KEYMAP}
 
 PC_DTYPE = np.dtype([
     ("sm_id", np.int16),
+    ("slot", np.int16),
+    ("die", np.int8),
     ("unit", np.uint16),
     ("gpc", np.int16),
     ("tpc", np.int16),
@@ -41,6 +43,17 @@ PC_DTYPE = np.dtype([
     ("not_issued", np.uint8),
 ])
 
+# Verified architectural PMA SM unit layouts:
+#   gpc = (unit - base) // stride
+#   loc = (unit - base) % stride   (0 .. 2*tpcs_per_gpc - 1)
+#   tpc = loc % tpcs_per_gpc, sm_in_tpc = loc // tpcs_per_gpc
+#   slot = gpc * (2 * tpcs_per_gpc) + tpc * 2 + sm_in_tpc   (matches LOPDATA valid_slots 1:1!)
+ARCH_TOPO: dict[str, dict[str, int]] = {
+    "sm_100": {"base": 1064, "stride": 46, "tpcs_per_gpc": 10, "max_gpcs": 8,  "dies": 2},
+    "sm_90":  {"base": 1029, "stride": 64, "tpcs_per_gpc": 9,  "max_gpcs": 8,  "dies": 1},
+    "sm_120": {"base": 1012, "stride": 29, "tpcs_per_gpc": 8,  "max_gpcs": 12, "dies": 1},
+}
+
 
 def raw_pma_packets(path: str | Path) -> np.ndarray:
     """Return untouched 32-byte PMA packets as an (N, 32) uint8 array."""
@@ -49,12 +62,74 @@ def raw_pma_packets(path: str | Path) -> np.ndarray:
     return raw[:n].reshape(-1, 32)
 
 
-def infer_topology(units: np.ndarray) -> dict:
-    """Infer exact physical GPC/TPC floorsweep from observed PMA SM unit IDs."""
+def _match_arch_topo(uniq: list[int], arch: str = "auto") -> tuple[str, dict[str, int]] | None:
+    order = [arch] if arch in ARCH_TOPO else ["sm_100", "sm_90", "sm_120"]
+    for name in order:
+        spec = ARCH_TOPO[name]
+        base, stride = spec["base"], spec["stride"]
+        max_loc = 2 * spec["tpcs_per_gpc"]
+        max_gpcs = spec["max_gpcs"]
+        if all(u >= base and 0 <= (u - base) // stride < max_gpcs and (u - base) % stride < max_loc for u in uniq):
+            return name, spec
+    return None
+
+
+def infer_topology(units: np.ndarray, arch: str = "auto") -> dict:
+    """Infer exact physical GPC/TPC/slot/die topology from observed PMA SM unit IDs.
+
+    Maps each PMA unit to its invariant architectural SM slot (`slot == LOPDATA units.slot`)
+    regardless of grid size or cluster launch count, preventing SM renumbering or synthetic GPC splits.
+    """
     uniq = sorted(int(u) for u in np.unique(units))
     if not uniq:
-        return {"num_sms": 0, "num_gpcs": 0, "sms_per_gpc": [], "unit_to_sm": {}, "unit_to_gpc_tpc": {}}
-    # Group unit IDs into GPCs by detecting inter-GPC gaps (> 4 between consecutive SM unit IDs)
+        return {
+            "num_sms": 0, "num_gpcs": 0, "dies": 1, "sms_per_gpc": [],
+            "unit_to_sm": {}, "unit_to_slot": {}, "unit_to_die": {}, "unit_to_gpc_tpc": {},
+        }
+
+    matched = _match_arch_topo(uniq, arch=arch)
+    if matched is not None:
+        arch_name, spec = matched
+        base, stride = spec["base"], spec["stride"]
+        tpcs = spec["tpcs_per_gpc"]
+        max_gpcs = spec["max_gpcs"]
+        dies = spec["dies"]
+        slots_per_gpc = 2 * tpcs
+        sms_per_gpc = [0] * max_gpcs
+        unit_to_slot: dict[int, int] = {}
+        unit_to_die: dict[int, int] = {}
+        unit_to_gt: dict[int, tuple[int, int]] = {}
+        for u in uniq:
+            g = (u - base) // stride
+            loc = (u - base) % stride
+            tpc = loc % tpcs
+            sm_in_tpc = loc // tpcs
+            slot = g * slots_per_gpc + tpc * 2 + sm_in_tpc
+            die = 1 if (dies == 2 and g >= max_gpcs // 2) else 0
+            sms_per_gpc[g] += 1
+            unit_to_slot[u] = slot
+            unit_to_die[u] = die
+            unit_to_gt[u] = (g, tpc)
+        # Keep sm_id ordered by architectural slot so dense indexing is deterministic
+        by_slot = sorted(uniq, key=lambda u: unit_to_slot[u])
+        unit_to_sm = {u: i for i, u in enumerate(by_slot)}
+        return {
+            "arch": arch_name,
+            "num_sms": len(uniq),
+            "num_gpcs": max_gpcs,
+            "active_gpcs": sum(1 for c in sms_per_gpc if c > 0),
+            "dies": dies,
+            "slots_per_gpc": slots_per_gpc,
+            "sms_per_gpc": sms_per_gpc,
+            "unit_min": uniq[0],
+            "unit_max": uniq[-1],
+            "unit_to_sm": unit_to_sm,
+            "unit_to_slot": unit_to_slot,
+            "unit_to_die": unit_to_die,
+            "unit_to_gpc_tpc": unit_to_gt,
+        }
+
+    # Generic fallback for synthetic / unknown architectures: group unit IDs by inter-GPC gap (> 4)
     gpcs: list[list[int]] = [[uniq[0]]]
     for u in uniq[1:]:
         if u - gpcs[-1][-1] > 4:
@@ -62,18 +137,25 @@ def infer_topology(units: np.ndarray) -> dict:
         else:
             gpcs[-1].append(u)
     unit_to_sm = {u: i for i, u in enumerate(uniq)}
-    unit_to_gt: dict[int, tuple[int, int]] = {}
+    unit_to_slot = dict(unit_to_sm)
+    unit_to_die = {u: 0 for u in uniq}
+    unit_to_gt = {}
     for g, grp in enumerate(gpcs):
         base = grp[0]
         for u in grp:
             unit_to_gt[u] = (g, (u - base) // 2)
     return {
+        "arch": arch,
         "num_sms": len(uniq),
         "num_gpcs": len(gpcs),
+        "active_gpcs": len(gpcs),
+        "dies": 1,
         "sms_per_gpc": [len(g) for g in gpcs],
         "unit_min": uniq[0],
         "unit_max": uniq[-1],
         "unit_to_sm": unit_to_sm,
+        "unit_to_slot": unit_to_slot,
+        "unit_to_die": unit_to_die,
         "unit_to_gpc_tpc": unit_to_gt,
     }
 
@@ -144,22 +226,35 @@ def _load_cupti_pc_offsets(csv_path: str | Path) -> dict[int, int]:
 
 
 def _calibrate_pc_base(pcs: np.ndarray, cupti_counts: dict[int, int]) -> int:
-    """Find exact virtual-address base so (pc - base) matches CUPTI's pc_offset distribution."""
+    """Find exact virtual-address base so (pc - base) matches CUPTI's pc_offset distribution.
+
+    Enforces `0 <= base <= pcs.min()` so pc_offset is never negative (critical on stripped or
+    hand-assembled cubins where ELF st_size truncates CUPTI's parsed CSV to the prologue).
+    """
     if len(pcs) == 0 or not cupti_counts:
         return int(pcs.min()) if len(pcs) else 0
-    raw_top = collections.Counter(pcs.tolist()).most_common(8)
-    cup_top = sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:8]
-    cup_set = set(cupti_counts.keys())
-    best_base, best_hits = int(pcs.min()), -1
     uniq_pcs = np.unique(pcs)
-    for r_pc, _ in raw_top:
-        for c_off, _ in cup_top:
+    pc_min = int(uniq_pcs[0])
+    # Pair both hottest AND lowest raw PCs with hottest AND lowest CUPTI offsets so prologue-only CSVs align cleanly
+    raw_cands = list(dict.fromkeys([int(p) for p, _ in collections.Counter(pcs.tolist()).most_common(8)] + [int(p) for p in uniq_pcs[:8]]))
+    cup_cands = list(dict.fromkeys([c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:8]] + sorted(cupti_counts.keys())[:8]))
+    cup_set = set(cupti_counts.keys())
+    best_base, best_score = pc_min, (-1, -1)
+    for r_pc in raw_cands:
+        for c_off in cup_cands:
             base = r_pc - c_off
-            if base < 0:
+            if base < 0 or base > pc_min:
                 continue
-            hits = sum(1 for p in uniq_pcs if (int(p) - base) in cup_set)
-            if hits > best_hits:
-                best_hits, best_base = hits, base
+            hits = 0
+            weight = 0
+            for p in uniq_pcs:
+                off = int(p) - base
+                if off in cup_set:
+                    hits += 1
+                    weight += cupti_counts[off]
+            score = (hits, weight)
+            if score > best_score:
+                best_score, best_base = score, base
     return best_base
 
 
@@ -171,9 +266,9 @@ def decode_pma(pma_path: str | Path, arch: str = "auto",
     """
     pkts = raw_pma_packets(pma_path)
     recs, units, seqs, pkt_idxs = _extract_9b_records(pkts)
-    topo = infer_topology(units)
     n = len(recs)
     if n == 0:
+        topo = infer_topology(units, arch=arch)
         return np.empty(0, dtype=PC_DTYPE), topo, KEYMAPS.get(arch, SM100_KEYMAP)
 
     lo = recs[:, :8].copy().view(np.uint64).ravel()
@@ -182,7 +277,14 @@ def decode_pma(pma_path: str | Path, arch: str = "auto",
     if arch == "auto":
         # On sm_90 / sm_100, b8 is 0x3f or 0x7f (low 6 bits all 1s); on sm_120, b8[7:4]=warp_in_smsp, b8[3]=not_issued.
         frac_3f7f = float(np.mean((b8 & 0x3F) == 0x3F))
-        arch = "sm_100" if frac_3f7f > 0.8 else "sm_120"
+        if frac_3f7f <= 0.8:
+            arch = "sm_120"
+        else:
+            # Distinguish sm_100 vs sm_90 from PMA unit IDs when possible
+            matched = _match_arch_topo(sorted(int(u) for u in np.unique(units)), arch="auto")
+            arch = matched[0] if (matched and matched[0] in ("sm_100", "sm_90")) else "sm_100"
+
+    topo = infer_topology(units, arch=arch)
 
     if arch == "sm_120":
         stall = (lo & 0x3F).astype(np.uint8)
@@ -201,8 +303,12 @@ def decode_pma(pma_path: str | Path, arch: str = "auto",
 
     out = np.empty(n, dtype=PC_DTYPE)
     u2sm = topo["unit_to_sm"]
+    u2slot = topo["unit_to_slot"]
+    u2die = topo["unit_to_die"]
     u2gt = topo["unit_to_gpc_tpc"]
     out["sm_id"] = [u2sm[int(u)] for u in units]
+    out["slot"] = [u2slot[int(u)] for u in units]
+    out["die"] = [u2die[int(u)] for u in units]
     out["unit"] = units
     out["gpc"] = [u2gt[int(u)][0] for u in units]
     out["tpc"] = [u2gt[int(u)][1] for u in units]

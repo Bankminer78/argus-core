@@ -41,7 +41,8 @@ def test_pma_sm100_and_sm120() -> None:
 
         arr, topo, km = argus.decode_pma(p / "cap_pma.bin", arch="auto", cupti_csv=p / "cap_pc_r0.csv")
         assert len(arr) == 3
-        assert topo["num_sms"] == 2 and topo["num_gpcs"] == 2 and topo["sms_per_gpc"] == [1, 1]
+        assert topo["num_sms"] == 2 and topo["num_gpcs"] == 8 and topo["active_gpcs"] == 2 and topo["sms_per_gpc"] == [1, 1, 0, 0, 0, 0, 0, 0]
+        assert list(arr["slot"]) == [0, 0, 20]
         assert list(arr["pc_offset"]) == [0x40, 0x80, 0x40]
         assert list(arr["warp"]) == [5, 5, 12]
         assert list(arr["not_issued"]) == [1, 0, 1]
@@ -201,6 +202,68 @@ def test_cli_sigpipe_handling() -> None:
     assert first.startswith("metric_") and "BrokenPipeError" not in err
 
 
+def test_stripped_cubin_pc_base_and_arch_slot_topology() -> None:
+    from argus.pma import _calibrate_pc_base, infer_topology
+    # Issue #7: CUPTI truncated to prologue (0x0000..0x0100), hottest raw PC is inner loop 0x08d0
+    true_base = 0x7F0000100000
+    pcs = np.array([true_base + 0x0000, true_base + 0x0070] + [true_base + 0x08d0] * 500, dtype=np.uint64)
+    cupti_prologue = {0x0000: 1, 0x0070: 5}
+    base = _calibrate_pc_base(pcs, cupti_prologue)
+    assert base == true_base, f"expected {hex(true_base)}, got {hex(base)}"
+    assert int((pcs.astype(np.int64) - base).min()) >= 0
+
+    # Even if 0x0000 wasn't sampled (only 0x0030 and 0x0070 in prologue + hot 0x08d0)
+    pcs2 = np.array([true_base + 0x0030, true_base + 0x0070] + [true_base + 0x08d0] * 500, dtype=np.uint64)
+    cupti2 = {0x0030: 2, 0x0070: 5}
+    assert _calibrate_pc_base(pcs2, cupti2) == true_base
+
+    # Issue #9: B200 partial / 1-SM launch must preserve invariant architectural slot & 8 GPCs & die ID
+    # Live-verified B200 GPU 7 silicon point: unit=1165 -> gpc=2, loc=9 -> tpc=9, sm=0 -> slot=58, die=0
+    t1 = infer_topology(np.array([1165], dtype=np.uint16), arch="sm_100")
+    assert t1["num_gpcs"] == 8 and t1["dies"] == 2
+    assert t1["unit_to_gpc_tpc"][1165] == (2, 9)
+    assert t1["unit_to_slot"][1165] == 58
+    assert t1["unit_to_die"][1165] == 0
+
+    # Sparse multi-GPC launch with adjacent missing TPCs (gap > 4 inside GPC 0) must NOT split GPC 0
+    # GPC 0: tpc=0 (1064), tpc=8 (1072); GPC 4: tpc=1 (1249, die=1); GPC 7: tpc=9 sm1 (1405 -> slot=159, die=1)
+    ts = infer_topology(np.array([1064, 1072, 1249, 1405], dtype=np.uint16), arch="sm_100")
+    assert ts["num_gpcs"] == 8 and ts["sms_per_gpc"] == [2, 0, 0, 0, 1, 0, 0, 1]
+    assert ts["unit_to_slot"][1064] == 0 and ts["unit_to_die"][1064] == 0
+    assert ts["unit_to_slot"][1072] == 16 and ts["unit_to_die"][1072] == 0
+    assert ts["unit_to_slot"][1249] == 82 and ts["unit_to_die"][1249] == 1
+    assert ts["unit_to_slot"][1405] == 159 and ts["unit_to_die"][1405] == 1
+
+
+def test_lazy_sql_and_vectorized_units() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        (p / "cap_pm_r0.csv").write_text("idx,t_start_ns,t_end_ns,sm__cycles_active.sum\n0,1000,1064,100\n1,1064,1128,200\n")
+        # Build a 160-slot dual-die ARGUS_U1 file with 20 segments (>8 triggers sparse vectorized path)
+        T, U = 20, 4
+        slots = np.array([0, 58, 82, 159], dtype=np.uint16)
+        buf = bytearray(b"ARGUSU1\x00")
+        buf += struct.pack("<II", T, 1)
+        m = b"sm__cycles_active.sum"
+        buf += struct.pack("<QHHHHd", 0xabc, U, 160, U, len(m), 1.0) + m + slots.tobytes()
+        buf += np.arange(T, dtype=np.uint64).tobytes()
+        buf += (np.arange(T, dtype=np.uint64) + 64).tobytes()
+        for si in range(T):
+            vals = np.array([si, 0, si * 2, 0], dtype=np.uint64)
+            buf += struct.pack("<QQ", U, int(vals.sum())) + vals.tobytes()
+        (p / "cap_units_r0.bin").write_bytes(bytes(buf))
+
+        r = argus.open(p, tag="cap")
+        srows = r.sql("SELECT COUNT(*) n FROM samples")
+        assert srows == [{"n": 2}]
+        # Critical for Issue #10: querying samples must NOT have loaded the heavy units table!
+        assert "samples" in r._loaded_tables and "units" not in r._loaded_tables
+
+        urows = r.sql("SELECT die, SUM(val) tot FROM units GROUP BY die ORDER BY die")
+        assert "units" in r._loaded_tables
+        assert urows == [{"die": 0, "tot": float(sum(range(T)))}, {"die": 1, "tot": float(sum(2 * i for i in range(T)))}]
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -208,4 +271,6 @@ if __name__ == "__main__":
     test_shared_lock_single_inode_and_mutual_exclusion()
     test_manifest_copied_after_capture_and_pc_func_join()
     test_cli_sigpipe_handling()
+    test_stripped_cubin_pc_base_and_arch_slot_topology()
+    test_lazy_sql_and_vectorized_units()
     print("ALL argus-core unit tests PASSED!")

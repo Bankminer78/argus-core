@@ -13,8 +13,8 @@
 //   ARGUS_SKIP         launches to skip (default: 0)
 //   ARGUS_MAX_RANGES   max launches to capture (default: 32)
 //   ARGUS_PROF_GATED   1 = only inside cudaProfilerStart/Stop (default: 0)
-//   ARGUS_HWBUF_MB     PM hardware buffer MB (default: 128)
-//   ARGUS_CHUNK        PM max samples per decode chunk (default: 16384)
+//   ARGUS_HWBUF_MB     PM hardware buffer MB (default: 256)
+//   ARGUS_CHUNK        PM minimum CounterDataImage samples (default: 16384; auto-scales with wall_us/interval_ns)
 #include <cupti_target.h>
 #include <cuda.h>
 #include <cupti.h>
@@ -23,6 +23,7 @@
 #include <cupti_pmsampling.h>
 #include <cupti_range_profiler.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -175,23 +176,15 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
     memcpy(post.data() + s0, saved.data(), L.seg_stride);
 }
 
-// Compact binary file ARGUS_U1: stores exact per-unit uint64 values + physical slot masks + timestamps.
-static void write_units_bin(const char* path,
-                            const LopLayout& L,
-                            const std::vector<uint8_t>& init,
-                            const std::vector<uint8_t>& post,
-                            const std::vector<uint64_t>& t_start,
-                            const std::vector<uint64_t>& t_end,
-                            const std::vector<size_t>& seg_indices) {
-    FILE* f = fopen(path, "wb");
-    if (!f) return;
+static void write_units_header(FILE* f, const LopLayout& L,
+                               const std::vector<uint64_t>& t_start,
+                               const std::vector<uint64_t>& t_end) {
     const char magic[8] = {'A','R','G','U','S','U','1','\0'};
-    uint32_t nseg = (uint32_t)seg_indices.size();
+    uint32_t nseg = (uint32_t)t_start.size();
     uint32_t nc = (uint32_t)L.counters.size();
     fwrite(magic, 1, 8, f);
     fwrite(&nseg, 4, 1, f);
     fwrite(&nc, 4, 1, f);
-    // Counter descriptors
     for (const auto& c : L.counters) {
         uint16_t mlen = (uint16_t)c.metric.size();
         uint16_t nvalid = (uint16_t)c.valid_slots.size();
@@ -204,27 +197,43 @@ static void write_units_bin(const char* path,
         if (mlen) fwrite(c.metric.data(), 1, mlen, f);
         if (nvalid) fwrite(c.valid_slots.data(), 2, nvalid, f);
     }
-    // Timestamps
     if (nseg) {
         fwrite(t_start.data(), 8, nseg, f);
         fwrite(t_end.data(), 8, nseg, f);
     }
-    // Per-segment, per-counter: block_count(u64), block_sum(u64), unit_vals[nvalid](u64)
-    std::vector<uint64_t> row;
-    for (size_t si : seg_indices) {
-        size_t pbase = (size_t)(L.seg_base + si * L.seg_stride + L.seg_hdr_sz);
-        for (const auto& c : L.counters) {
-            size_t b0 = pbase + (size_t)c.rec_off * 32;
-            uint64_t bcnt = xor_u64(init.data(), post.data(), b0);
-            uint64_t bsum = xor_u64(init.data(), post.data(), b0 + 8);
-            fwrite(&bcnt, 8, 1, f);
-            fwrite(&bsum, 8, 1, f);
-            row.resize(c.valid_slots.size());
-            for (size_t i = 0; i < c.valid_slots.size(); ++i)
-                row[i] = xor_u64(init.data(), post.data(), b0 + 32 + (size_t)c.valid_slots[i] * 32 + 8);
-            if (!row.empty()) fwrite(row.data(), 8, row.size(), f);
-        }
+}
+
+static void write_units_seg(FILE* f, const LopLayout& L,
+                            const std::vector<uint8_t>& init,
+                            const std::vector<uint8_t>& post,
+                            size_t si, std::vector<uint64_t>& row) {
+    size_t pbase = (size_t)(L.seg_base + si * L.seg_stride + L.seg_hdr_sz);
+    for (const auto& c : L.counters) {
+        size_t b0 = pbase + (size_t)c.rec_off * 32;
+        uint64_t bcnt = xor_u64(init.data(), post.data(), b0);
+        uint64_t bsum = xor_u64(init.data(), post.data(), b0 + 8);
+        fwrite(&bcnt, 8, 1, f);
+        fwrite(&bsum, 8, 1, f);
+        row.resize(c.valid_slots.size());
+        for (size_t i = 0; i < c.valid_slots.size(); ++i)
+            row[i] = xor_u64(init.data(), post.data(), b0 + 32 + (size_t)c.valid_slots[i] * 32 + 8);
+        if (!row.empty()) fwrite(row.data(), 8, row.size(), f);
     }
+}
+
+// Compact binary file ARGUS_U1: stores exact per-unit uint64 values + physical slot masks + timestamps.
+static void write_units_bin(const char* path,
+                            const LopLayout& L,
+                            const std::vector<uint8_t>& init,
+                            const std::vector<uint8_t>& post,
+                            const std::vector<uint64_t>& t_start,
+                            const std::vector<uint64_t>& t_end,
+                            const std::vector<size_t>& seg_indices) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    write_units_header(f, L, t_start, t_end);
+    std::vector<uint64_t> row;
+    for (size_t si : seg_indices) write_units_seg(f, L, init, post, si, row);
     fclose(f);
 }
 
@@ -234,7 +243,7 @@ static int g_skip = 0, g_max = 32, g_seen = 0, g_cap = 0, g_cur_idx = -1;
 static bool g_gated = false, g_active = true, g_ready = false, g_tried = false, g_in_range = false;
 static bool g_save_cdi = false, g_allow_replay = false;
 static uint64_t g_interval_ns = 100;
-static size_t g_hwbuf = 128ull << 20, g_chunk = 16384;
+static size_t g_hwbuf = 256ull << 20, g_chunk = 16384, g_cdi_max_samples = 0;
 static std::atomic<bool> g_cleaned{false};
 
 static CUpti_Profiler_Host_Object* g_host = nullptr;
@@ -360,6 +369,7 @@ static bool setup_pm(CUcontext ctx) {
         ds.maxSamples = g_chunk;
         if (cuptiPmSamplingGetCounterDataSize(&ds) != CUPTI_SUCCESS) return false;
         g_cdi.resize(ds.counterDataSize);
+        g_cdi_max_samples = g_chunk;
     }
 
     std::atexit(pm_cleanup);
@@ -421,70 +431,125 @@ static void dump_pm(int idx, const std::string& kn, double wall_us) {
     CUpti_PmSampling_Stop_Params sp = {CUpti_PmSampling_Stop_Params_STRUCT_SIZE}; sp.pPmSamplingObject = g_pm;
     cuptiPmSamplingStop(&sp);
 
-    char cpath[512], upath[512];
+    char cpath[512], upath[512], segpath[528];
     snprintf(cpath, sizeof cpath, "%s/%s_pm_r%d.csv", g_dir.c_str(), g_tag.c_str(), idx);
     snprintf(upath, sizeof upath, "%s/%s_units_r%d.bin", g_dir.c_str(), g_tag.c_str(), idx);
+    snprintf(segpath, sizeof segpath, "%s.seg", upath);
     FILE* f = fopen(cpath, "w");
     if (!f) return;
     fprintf(f, "idx,t_start_ns,t_end_ns");
     for (auto& m : g_metrics) fprintf(f, ",%s", m.c_str());
     fprintf(f, "\n");
 
-    memset(g_cdi.data(), 0, g_cdi.size());
-    CUpti_PmSampling_CounterDataImage_Initialize_Params di = {CUpti_PmSampling_CounterDataImage_Initialize_Params_STRUCT_SIZE};
-    di.pPmSamplingObject = g_pm; di.counterDataSize = g_cdi.size(); di.pCounterData = g_cdi.data();
-    cuptiPmSamplingCounterDataImageInitialize(&di);
-    g_cdi_init = g_cdi;
-
-    CUpti_PmSampling_DecodeData_Params dd = {CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
-    dd.pPmSamplingObject = g_pm; dd.pCounterDataImage = g_cdi.data(); dd.counterDataImageSize = g_cdi.size();
-    cuptiPmSamplingDecodeData(&dd);
-
-    if (g_save_cdi) {
-        char p1[512], p2[512];
-        snprintf(p1, sizeof p1, "%s/%s_cdi_init_r%d.bin", g_dir.c_str(), g_tag.c_str(), idx);
-        snprintf(p2, sizeof p2, "%s/%s_cdi_post_r%d.bin", g_dir.c_str(), g_tag.c_str(), idx);
-        FILE* f1 = fopen(p1, "wb"); if (f1) { fwrite(g_cdi_init.data(), 1, g_cdi_init.size(), f1); fclose(f1); }
-        FILE* f2 = fopen(p2, "wb"); if (f2) { fwrite(g_cdi.data(), 1, g_cdi.size(), f2); fclose(f2); }
+    // Auto-scale CounterDataImage capacity to cover the full launch wall time (since CUPTI
+    // finalizes the post-Stop hardware buffer on the first DecodeData call).
+    size_t est_samples = (size_t)((wall_us * 1000.0) / (double)(g_interval_ns ? g_interval_ns : 1) * 1.6) + 4096;
+    size_t need_samples = std::max(g_chunk, std::min(est_samples, (size_t)524288));
+    if (need_samples > g_cdi_max_samples) {
+        CUpti_PmSampling_GetCounterDataSize_Params ds = {CUpti_PmSampling_GetCounterDataSize_Params_STRUCT_SIZE};
+        ds.pPmSamplingObject = g_pm; ds.pMetricNames = g_mptrs.data(); ds.numMetrics = g_mptrs.size();
+        ds.maxSamples = need_samples;
+        if (cuptiPmSamplingGetCounterDataSize(&ds) == CUPTI_SUCCESS && ds.counterDataSize > 0) {
+            g_cdi.resize(ds.counterDataSize);
+            g_cdi_max_samples = need_samples;
+        }
     }
 
-    CUpti_PmSampling_GetCounterDataInfo_Params inf = {CUpti_PmSampling_GetCounterDataInfo_Params_STRUCT_SIZE};
-    inf.pCounterDataImage = g_cdi.data(); inf.counterDataImageSize = g_cdi.size();
-    cuptiPmSamplingGetCounterDataInfo(&inf);
-
+    FILE* sf = fopen(segpath, "wb");
     std::vector<double> vals(g_metrics.size(), 0.0);
-    std::vector<uint64_t> ts, te;
-    std::vector<size_t> seg_idx;
-    for (size_t i = 0; i < inf.numCompletedSamples; ++i) {
-        CUpti_PmSampling_CounterData_GetSampleInfo_Params si = {CUpti_PmSampling_CounterData_GetSampleInfo_Params_STRUCT_SIZE};
-        si.pPmSamplingObject = g_pm; si.pCounterDataImage = g_cdi.data(); si.counterDataImageSize = g_cdi.size(); si.sampleIndex = i;
-        cuptiPmSamplingCounterDataGetSampleInfo(&si);
-        if (seg_idx.empty() && i == 0 && (si.startTimestamp == 0 || (si.endTimestamp > si.startTimestamp && (si.endTimestamp - si.startTimestamp) > g_interval_ns * 20)))
-            continue;
-        CUpti_Profiler_Host_EvaluateToGpuValues_Params ev = {CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
-        ev.pHostObject = g_host; ev.pCounterDataImage = g_cdi.data(); ev.counterDataImageSize = g_cdi.size();
-        ev.ppMetricNames = g_mptrs.data(); ev.numMetrics = g_mptrs.size(); ev.rangeIndex = i; ev.pMetricValues = vals.data();
-        cuptiProfilerHostEvaluateToGpuValues(&ev);
+    std::vector<uint64_t> all_ts, all_te, row;
+    LopLayout L;
+    bool layout_ok = false;
+    int any_ovf = 0, truncated = 0;
+    size_t chunks = 0;
 
-        fprintf(f, "%zu,%llu,%llu", seg_idx.size(), (unsigned long long)si.startTimestamp, (unsigned long long)si.endTimestamp);
-        for (double v : vals) fprintf(f, ",%.10g", v);
-        fprintf(f, "\n");
-        ts.push_back(si.startTimestamp); te.push_back(si.endTimestamp); seg_idx.push_back(i);
+    // Drain hardware-buffer records across chunks until END_OF_RECORDS or 0 completed samples.
+    while (true) {
+        memset(g_cdi.data(), 0, g_cdi.size());
+        CUpti_PmSampling_CounterDataImage_Initialize_Params di = {CUpti_PmSampling_CounterDataImage_Initialize_Params_STRUCT_SIZE};
+        di.pPmSamplingObject = g_pm; di.counterDataSize = g_cdi.size(); di.pCounterData = g_cdi.data();
+        cuptiPmSamplingCounterDataImageInitialize(&di);
+        g_cdi_init = g_cdi;
+
+        CUpti_PmSampling_DecodeData_Params dd = {CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
+        dd.pPmSamplingObject = g_pm; dd.pCounterDataImage = g_cdi.data(); dd.counterDataImageSize = g_cdi.size();
+        CUptiResult dr = cuptiPmSamplingDecodeData(&dd);
+        if (dd.overflow) any_ovf = 1;
+
+        if (g_save_cdi && chunks == 0) {
+            char p1[512], p2[512];
+            snprintf(p1, sizeof p1, "%s/%s_cdi_init_r%d.bin", g_dir.c_str(), g_tag.c_str(), idx);
+            snprintf(p2, sizeof p2, "%s/%s_cdi_post_r%d.bin", g_dir.c_str(), g_tag.c_str(), idx);
+            FILE* f1 = fopen(p1, "wb"); if (f1) { fwrite(g_cdi_init.data(), 1, g_cdi_init.size(), f1); fclose(f1); }
+            FILE* f2 = fopen(p2, "wb"); if (f2) { fwrite(g_cdi.data(), 1, g_cdi.size(), f2); fclose(f2); }
+        }
+
+        CUpti_PmSampling_GetCounterDataInfo_Params inf = {CUpti_PmSampling_GetCounterDataInfo_Params_STRUCT_SIZE};
+        inf.pCounterDataImage = g_cdi.data(); inf.counterDataImageSize = g_cdi.size();
+        cuptiPmSamplingGetCounterDataInfo(&inf);
+        if (inf.numCompletedSamples == 0) break;
+
+        if (!layout_ok && parse_lop_layout(g_cdi, L)) {
+            identify_counters(g_host, g_mptrs, g_cdi_init, g_cdi, L);
+            layout_ok = true;
+        }
+
+        for (size_t i = 0; i < inf.numCompletedSamples; ++i) {
+            CUpti_PmSampling_CounterData_GetSampleInfo_Params si = {CUpti_PmSampling_CounterData_GetSampleInfo_Params_STRUCT_SIZE};
+            si.pPmSamplingObject = g_pm; si.pCounterDataImage = g_cdi.data(); si.counterDataImageSize = g_cdi.size(); si.sampleIndex = i;
+            cuptiPmSamplingCounterDataGetSampleInfo(&si);
+            if (all_ts.empty() && chunks == 0 && i == 0 &&
+                (si.startTimestamp == 0 || (si.endTimestamp > si.startTimestamp && (si.endTimestamp - si.startTimestamp) > g_interval_ns * 20)))
+                continue;
+            CUpti_Profiler_Host_EvaluateToGpuValues_Params ev = {CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
+            ev.pHostObject = g_host; ev.pCounterDataImage = g_cdi.data(); ev.counterDataImageSize = g_cdi.size();
+            ev.ppMetricNames = g_mptrs.data(); ev.numMetrics = g_mptrs.size(); ev.rangeIndex = i; ev.pMetricValues = vals.data();
+            cuptiProfilerHostEvaluateToGpuValues(&ev);
+
+            fprintf(f, "%zu,%llu,%llu", all_ts.size(), (unsigned long long)si.startTimestamp, (unsigned long long)si.endTimestamp);
+            for (double v : vals) fprintf(f, ",%.10g", v);
+            fprintf(f, "\n");
+            all_ts.push_back(si.startTimestamp);
+            all_te.push_back(si.endTimestamp);
+            if (layout_ok && sf) write_units_seg(sf, L, g_cdi_init, g_cdi, i, row);
+        }
+        ++chunks;
+        if (dd.decodeStopReason == CUPTI_PM_SAMPLING_DECODE_STOP_REASON_COUNTER_DATA_FULL) truncated = 1;
+        else truncated = 0;
+        if (dr != CUPTI_SUCCESS || chunks >= 1024) break;
+        if (dd.decodeStopReason == CUPTI_PM_SAMPLING_DECODE_STOP_REASON_END_OF_RECORDS &&
+            inf.numPopulatedSamples < inf.numTotalSamples)
+            break;
     }
     fclose(f);
-
-    LopLayout L;
-    if (parse_lop_layout(g_cdi, L) && !seg_idx.empty()) {
-        identify_counters(g_host, g_mptrs, g_cdi_init, g_cdi, L);
-        write_units_bin(upath, L, g_cdi_init, g_cdi, ts, te, seg_idx);
+    if (sf) fclose(sf);
+    if (truncated) {
+        fprintf(stderr, "[argus-pm] WARNING: CounterDataImage full (%zu samples); set ARGUS_CHUNK larger to avoid truncation\n", all_ts.size());
     }
+
+    if (layout_ok && !all_ts.empty()) {
+        FILE* uf = fopen(upath, "wb");
+        FILE* rf = fopen(segpath, "rb");
+        if (uf) {
+            write_units_header(uf, L, all_ts, all_te);
+            if (rf) {
+                std::vector<uint8_t> buf(1 << 20);
+                size_t nr;
+                while ((nr = fread(buf.data(), 1, buf.size(), rf)) > 0) fwrite(buf.data(), 1, nr, uf);
+            }
+            fclose(uf);
+        }
+        if (rf) fclose(rf);
+    }
+    unlink(segpath);
+
     if (g_launchf) {
-        fprintf(g_launchf, "{\"kind\":\"pm\",\"range\":%d,\"kernel\":\"%s\",\"interval_ns\":%llu,\"samples\":%zu,\"overflow\":%d,\"wall_us\":%.1f,\"csv\":\"%s\",\"units\":\"%s\"}\n",
-                idx, kn.c_str(), (unsigned long long)g_interval_ns, seg_idx.size(), (int)dd.overflow, wall_us, cpath, upath);
+        fprintf(g_launchf, "{\"kind\":\"pm\",\"range\":%d,\"kernel\":\"%s\",\"interval_ns\":%llu,\"samples\":%zu,\"chunks\":%zu,\"overflow\":%d,\"truncated\":%d,\"wall_us\":%.1f,\"csv\":\"%s\",\"units\":\"%s\"}\n",
+                idx, kn.c_str(), (unsigned long long)g_interval_ns, all_ts.size(), chunks, any_ovf, truncated, wall_us, cpath, upath);
         fflush(g_launchf);
     }
-    fprintf(stderr, "[argus-pm] range=%d kernel=%s samples=%zu ovf=%d wall_us=%.1f\n",
-            idx, kn.c_str(), seg_idx.size(), (int)dd.overflow, wall_us);
+    fprintf(stderr, "[argus-pm] range=%d kernel=%s samples=%zu chunks=%zu ovf=%d trunc=%d wall_us=%.1f\n",
+            idx, kn.c_str(), all_ts.size(), chunks, any_ovf, truncated, wall_us);
 }
 
 static const char* kname(const CUpti_CallbackData* cb, CUfunction fn) {

@@ -30,10 +30,10 @@ python3 -m argus metrics --pm lts
 
 # 3. Capture per-unit 32 ns waveforms (every SM, L2 slice, DRAM channel) in 1 pass
 python3 -m argus capture --mode pm --interval-ns 32 \
-  --metrics sm__cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors.sum,dram__bytes_read.sum \
+  --metrics sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed,lts__t_sectors_srcunit_tex.sum,dram__bytes_read.sum,dram__bytes_write.sum \
   --out ./cap_pm -- ./my_binary
 
-# 4. Capture per-unit per-launch counters in 1 pass (zero replay)
+# 4. Capture per-unit per-launch counters in 1 pass (zero replay; includes Range-only L1/L2 read metrics)
 python3 -m argus capture --mode range --out ./cap_range -- ./my_binary
 
 # 5. Capture raw joint PC samples (SM x warp x PC x stall x local order)
