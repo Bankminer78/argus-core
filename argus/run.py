@@ -536,6 +536,11 @@ class Run:
         """
         self._roles_override = self._normalize_roles(roles)
         if self._db is not None:
+            for vw in ("pc_sass", "pc_sass_by_role"):
+                if vw in self._loaded_tables or vw in self._schema_tables:
+                    self._db.execute(f"DROP VIEW IF EXISTS {vw}")
+                    self._loaded_tables.discard(vw)
+                    self._schema_tables.discard(vw)
             for tbl in ("pc", "pc_agg", "roles"):
                 if tbl in self._loaded_tables or tbl in self._schema_tables:
                     self._db.execute(f"DROP TABLE IF EXISTS {tbl}")
@@ -701,7 +706,8 @@ class Run:
                     "tc_cycles_sm_sum", "active_cycles_sm_sum", "elapsed_cycles_sm_sum",
                     "active_cycles_max_sm", "elapsed_cycles_max_sm", "cupti_boundary_idle_cycles",
                     "dram_read_bytes", "dram_write_bytes",
-                    "xbar_read_bytes", "l2_read_bytes", "l2_write_bytes", "l2_red_bytes",
+                    "xbar_read_bytes", "xbar_write_bytes",
+                    "l2_read_bytes", "l2_write_bytes", "l2_red_bytes",
                 ):
                     vals = [float(r[ak]) for r in rows if ak in r and isinstance(r[ak], (int, float)) and not isinstance(r[ak], bool)]
                     if vals:
@@ -744,6 +750,17 @@ class Run:
                             agg_out["skew"] = 1.0 - active_sum / act_denom
                 if "xbar_read_bytes" in agg_out and active_sum is not None and active_sum > 0:
                     agg_out["xbar_bytes_per_clk_sm"] = agg_out["xbar_read_bytes"] / active_sum
+                if "xbar_write_bytes" in agg_out:
+                    for r in rows:
+                        if "xbar_write_metric" in r:
+                            agg_out["xbar_write_metric"] = r["xbar_write_metric"]
+                            break
+                    if active_sum is not None and active_sum > 0:
+                        agg_out["xbar_write_bytes_per_clk_sm"] = agg_out["xbar_write_bytes"] / active_sum
+                        if "xbar_read_bytes" in agg_out:
+                            agg_out["xbar_total_bytes_per_clk_sm"] = (
+                                agg_out["xbar_read_bytes"] + agg_out["xbar_write_bytes"]
+                            ) / active_sum
                 for nested in ("l2_miss_bytes", "l2_hit_bytes"):
                     sub_dicts = [r[nested] for r in rows if isinstance(r.get(nested), dict)]
                     if sub_dicts:
@@ -783,7 +800,7 @@ class Run:
             }
             if kernels:
                 agg_out["kernel"] = kernels[0] if len(set(kernels)) == 1 else kernels
-            skip_keys = {"range_idx", "kernel", "manifest_floors", "l2_star_metric", "l2_miss_bytes", "l2_hit_bytes", "l2_warm_entry"}
+            skip_keys = {"range_idx", "kernel", "manifest_floors", "l2_star_metric", "xbar_write_metric", "l2_miss_bytes", "l2_hit_bytes", "l2_warm_entry"}
             all_keys = list(dict.fromkeys(k for r in rows for k in r.keys()))
             for k in all_keys:
                 if k in skip_keys:
@@ -801,7 +818,7 @@ class Run:
                         sk: float(agg_fn([sd[sk] for sd in sub_dicts if sk in sd]))
                         for sk in sub_keys
                     }
-            for meta_k in ("l2_star_metric", "manifest_floors"):
+            for meta_k in ("l2_star_metric", "xbar_write_metric", "manifest_floors"):
                 for r in rows:
                     if meta_k in r:
                         agg_out[meta_k] = r[meta_k]
@@ -915,10 +932,41 @@ class Run:
         dram_rd = _total("dram__bytes_read.sum")
         dram_wr = _total("dram__bytes_write.sum")
         xbar_rd = _total("l1tex__m_xbar2l1tex_read_bytes.sum")
+        xbar_wr_direct = _total("l1tex__m_l1tex2xbar_write_bytes.sum")
+        xbar_wr_tma_st = _total("l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_st.sum")
+        xbar_wr_tma_red = _total("l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_red.sum")
         l2_rd_sec = _total("lts__t_sectors_srcunit_tex_op_read.sum")
         l2_wr_sec = _total("lts__t_sectors_srcunit_tex_op_write.sum")
         l2_red_sec = _total("lts__t_sectors_srcunit_tex_op_red.sum")
         l2_rd = l2_rd_sec * 32.0 if l2_rd_sec is not None else None
+        l2_wr = l2_wr_sec * 32.0 if l2_wr_sec is not None else None
+        l2_red = l2_red_sec * 32.0 if l2_red_sec is not None else None
+
+        xbar_wr: float | None = None
+        xbar_wr_metric: str | None = None
+        if xbar_wr_direct is not None:
+            xbar_wr = xbar_wr_direct
+            xbar_wr_metric = "l1tex__m_l1tex2xbar_write_bytes.sum"
+        elif xbar_wr_tma_st is not None or xbar_wr_tma_red is not None:
+            xbar_wr = (xbar_wr_tma_st or 0.0) + (xbar_wr_tma_red or 0.0)
+            xbar_wr_metric = (
+                "l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_st+red.sum"
+                if (xbar_wr_tma_st is not None and xbar_wr_tma_red is not None)
+                else ("l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_st.sum"
+                      if xbar_wr_tma_st is not None
+                      else "l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_red.sum")
+            )
+        elif l2_wr is not None or l2_red is not None:
+            # On GB100, l1tex__m_l1tex2xbar_write_bytes.sum requires P=2 (P=3 with xbar2l1tex_read),
+            # whereas lts__t_sectors_srcunit_tex_op_{write,red}.sum are P=1 and byte-exact (1.000x, zero fanout/double-count).
+            xbar_wr = (l2_wr or 0.0) + (l2_red or 0.0)
+            xbar_wr_metric = (
+                "lts__t_sectors_srcunit_tex_op_write+red.sum"
+                if (l2_wr is not None and l2_red is not None)
+                else ("lts__t_sectors_srcunit_tex_op_write.sum"
+                      if l2_wr is not None
+                      else "lts__t_sectors_srcunit_tex_op_red.sum")
+            )
 
         if dram_rd is not None:
             out["dram_read_bytes"] = dram_rd
@@ -928,12 +976,20 @@ class Run:
             out["xbar_read_bytes"] = xbar_rd
             if active_sum is not None and active_sum > 0:
                 out["xbar_bytes_per_clk_sm"] = xbar_rd / active_sum
+        if xbar_wr is not None:
+            out["xbar_write_bytes"] = xbar_wr
+            if xbar_wr_metric is not None:
+                out["xbar_write_metric"] = xbar_wr_metric
+            if active_sum is not None and active_sum > 0:
+                out["xbar_write_bytes_per_clk_sm"] = xbar_wr / active_sum
+                if xbar_rd is not None:
+                    out["xbar_total_bytes_per_clk_sm"] = (xbar_rd + xbar_wr) / active_sum
         if l2_rd is not None:
             out["l2_read_bytes"] = l2_rd
-        if l2_wr_sec is not None:
-            out["l2_write_bytes"] = l2_wr_sec * 32.0
-        if l2_red_sec is not None:
-            out["l2_red_bytes"] = l2_red_sec * 32.0
+        if l2_wr is not None:
+            out["l2_write_bytes"] = l2_wr
+        if l2_red is not None:
+            out["l2_red_bytes"] = l2_red
 
         miss_map = (
             ("evict_last", "lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_miss.sum"),
@@ -1285,6 +1341,11 @@ class Run:
             )
             con.execute("CREATE INDEX IF NOT EXISTS idx_sass_func_off ON sass(func, pc_offset)")
             con.execute("CREATE INDEX IF NOT EXISTS idx_sass_off ON sass(pc_offset)")
+        elif name in ("pc_sass", "pc_sass_by_role"):
+            self._load_table(con, "pc_agg")
+            self._load_table(con, "sass")
+            con.execute(self._FIXED_VIEW_DDL[name])
+            self._schema_tables.add(name)
         elif name == "op_marks":
             con.execute("CREATE TABLE IF NOT EXISTS op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)")
             self._schema_tables.add("op_marks")
@@ -1399,6 +1460,14 @@ class Run:
         "units_meta": ["counter_idx", "metric", "num_units", "max_recs", "scale", "exact", "dies", "unit_domain", "per_sm_divisor"],
         "units": ["seg", "range_idx", "t_start_ns", "t_end_ns", "counter_idx", "metric", "unit_idx", "slot", "die", "raw_val", "val"],
         "sass": ["func", "pc_offset", "op", "text", "hex", "ctl_hex", "ctl_stall", "ctl_yield", "ctl_wb", "ctl_rb", "ctl_wait_mask"],
+        "pc_sass": [
+            "func", "pc_offset", "pc_hex", "role", "stall", "samples", "pct_of_func",
+            "inst", "ctl_stall", "ctl_yield", "ctl_wb", "ctl_rb", "ctl_wait_mask", "op",
+        ],
+        "pc_sass_by_role": [
+            "func", "role", "pc_offset", "pc_hex", "stall", "samples", "pct_of_role", "pct_of_func",
+            "inst", "ctl_stall", "ctl_yield", "ctl_wb", "ctl_rb", "ctl_wait_mask", "op",
+        ],
         "op_marks": ["sm_id", "op_id", "t_ns", "pm0", "pm1", "pm2", "pm3"],
     }
 
@@ -1430,7 +1499,7 @@ class Run:
                 else:
                     ordered = ["idx", "range"] + [c for c in raw_cols if c not in ("idx", "range")]
                 out["samples"] = [re.sub(r"[^A-Za-z0-9_]", "_", c) for c in ordered]
-        for t in ("units_meta", "units", "sass", "op_marks"):
+        for t in ("units_meta", "units", "sass", "pc_sass", "pc_sass_by_role", "op_marks"):
             out[t] = list(self._FIXED_TABLE_SCHEMAS[t])
         man = self.manifest()
         if isinstance(man, dict):
@@ -1465,7 +1534,70 @@ class Run:
                 out["roles"] = [c for c, _ in cols]
         return out
 
-    _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors", "roles")
+    _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "pc_sass", "pc_sass_by_role", "op_marks", "ops", "tensors", "floors", "roles")
+
+    _FIXED_VIEW_DDL: dict[str, str] = {
+        "pc_sass": (
+            "CREATE VIEW IF NOT EXISTS pc_sass AS "
+            "WITH agg AS ("
+            "  SELECT func, pc_offset, role, stall, SUM(samples) AS samples "
+            "  FROM pc_agg GROUP BY func, pc_offset, role, stall"
+            "), fn_tot AS ("
+            "  SELECT func, SUM(samples) AS fn_samples FROM agg GROUP BY func"
+            ") "
+            "SELECT "
+            "  a.func AS func, "
+            "  a.pc_offset AS pc_offset, "
+            "  CASE WHEN a.pc_offset >= 0 THEN printf('0x%04x', a.pc_offset) ELSE printf('-0x%04x', -a.pc_offset) END AS pc_hex, "
+            "  a.role AS role, "
+            "  a.stall AS stall, "
+            "  a.samples AS samples, "
+            "  ROUND(100.0 * a.samples / NULLIF(t.fn_samples, 0), 4) AS pct_of_func, "
+            "  COALESCE(s.text, '') AS inst, "
+            "  s.ctl_stall AS ctl_stall, "
+            "  s.ctl_yield AS ctl_yield, "
+            "  s.ctl_wb AS ctl_wb, "
+            "  s.ctl_rb AS ctl_rb, "
+            "  s.ctl_wait_mask AS ctl_wait_mask, "
+            "  COALESCE(s.op, '') AS op "
+            "FROM agg a "
+            "JOIN fn_tot t ON a.func = t.func "
+            "LEFT JOIN sass s ON a.func = s.func AND a.pc_offset = s.pc_offset "
+            "ORDER BY a.samples DESC, a.pc_offset ASC"
+        ),
+        "pc_sass_by_role": (
+            "CREATE VIEW IF NOT EXISTS pc_sass_by_role AS "
+            "WITH agg AS ("
+            "  SELECT func, role, pc_offset, stall, SUM(samples) AS samples "
+            "  FROM pc_agg GROUP BY func, role, pc_offset, stall"
+            "), role_tot AS ("
+            "  SELECT func, role, SUM(samples) AS role_samples FROM agg GROUP BY func, role"
+            "), fn_tot AS ("
+            "  SELECT func, SUM(samples) AS fn_samples FROM agg GROUP BY func"
+            ") "
+            "SELECT "
+            "  a.func AS func, "
+            "  a.role AS role, "
+            "  a.pc_offset AS pc_offset, "
+            "  CASE WHEN a.pc_offset >= 0 THEN printf('0x%04x', a.pc_offset) ELSE printf('-0x%04x', -a.pc_offset) END AS pc_hex, "
+            "  a.stall AS stall, "
+            "  a.samples AS samples, "
+            "  ROUND(100.0 * a.samples / NULLIF(rt.role_samples, 0), 4) AS pct_of_role, "
+            "  ROUND(100.0 * a.samples / NULLIF(ft.fn_samples, 0), 4) AS pct_of_func, "
+            "  COALESCE(s.text, '') AS inst, "
+            "  s.ctl_stall AS ctl_stall, "
+            "  s.ctl_yield AS ctl_yield, "
+            "  s.ctl_wb AS ctl_wb, "
+            "  s.ctl_rb AS ctl_rb, "
+            "  s.ctl_wait_mask AS ctl_wait_mask, "
+            "  COALESCE(s.op, '') AS op "
+            "FROM agg a "
+            "JOIN role_tot rt ON a.func = rt.func AND a.role = rt.role "
+            "JOIN fn_tot ft ON a.func = ft.func "
+            "LEFT JOIN sass s ON a.func = s.func AND a.pc_offset = s.pc_offset "
+            "ORDER BY a.func ASC, a.role ASC, a.samples DESC, a.pc_offset ASC"
+        ),
+    }
 
     _FIXED_TABLE_DDL: dict[str, str] = {
         "launches": "CREATE TABLE IF NOT EXISTS launches(kind TEXT, range_idx INT, kernel TEXT, samples INT, wall_us REAL)",
@@ -1480,6 +1612,12 @@ class Run:
     def _ensure_table_schema(self, con: sqlite3.Connection, name: str) -> None:
         """Create table DDL without populating millions of rows (used by sqlite_master / PRAGMA table_info)."""
         if name in self._schema_tables or name in self._loaded_tables:
+            return
+        if name in self._FIXED_VIEW_DDL:
+            self._ensure_table_schema(con, "pc_agg")
+            self._ensure_table_schema(con, "sass")
+            con.execute(self._FIXED_VIEW_DDL[name])
+            self._schema_tables.add(name)
             return
         if name in self._FIXED_TABLE_DDL:
             con.execute(self._FIXED_TABLE_DDL[name])

@@ -779,8 +779,8 @@ def test_issues_25_27_pc_base_prologue_and_schema_and_unit_array():
         sch = r_full.schema()
         # Verify schema() did NOT eagerly load raw pc into SQLite!
         assert "pc" not in r_full._loaded_tables
-        # Now verify 1:1 exact match against actual SQLite PRAGMA table_info for every table
-        db_tables = {row["name"] for row in r_full.sql("SELECT name FROM sqlite_master WHERE type='table'")}
+        # Now verify 1:1 exact match against actual SQLite PRAGMA table_info for every table & view
+        db_tables = {row["name"] for row in r_full.sql("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
         assert set(sch.keys()) == db_tables, f"schema keys {set(sch.keys())} != db {db_tables}"
         for t, cols in sch.items():
             pragma_cols = [row["name"] for row in r_full.sql(f"PRAGMA table_info({t})")]
@@ -1569,6 +1569,109 @@ def test_issue38_prefer_lts_read_for_l2_star_ratio_at_mc_mode_0():
         assert abs(f2["l2_star_ratio"] - 1.0) < 1e-9
 
 
+def test_issue39_xbar_write_rate_and_pc_sass_views():
+    """Issue #39: Run.floors() bidirectional xbar_write_bytes_per_clk_sm + lazy pc_sass / pc_sass_by_role SQL views."""
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1) Default P=1 range capture derives xbar_write_bytes_per_clk_sm from lts_write + lts_red
+        p = Path(td) / "xbar_p1"
+        p.mkdir()
+        _write_u1(p / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),                    # active_sum = 2000
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [2000, 2000]),      # 128,000 B -> 64.0 B/clk/SM
+            ("lts__t_sectors_srcunit_tex_op_write.sum", 2, 2, 1.0, [0, 1], [100, 100]),    # 6,400 B
+            ("lts__t_sectors_srcunit_tex_op_red.sum", 2, 2, 1.0, [0, 1], [25, 25]),        # 1,600 B -> total 8,000 B = 4.0 B/clk/SM
+        ])
+        r = argus.open(p, tag="cap")
+        f = r.floors()
+        assert abs(f["xbar_bytes_per_clk_sm"] - 64.0) < 1e-9
+        assert abs(f["xbar_write_bytes"] - 8000.0) < 1e-9
+        assert abs(f["xbar_write_bytes_per_clk_sm"] - 4.0) < 1e-9
+        assert abs(f["xbar_total_bytes_per_clk_sm"] - 68.0) < 1e-9
+        assert f["xbar_write_metric"] == "lts__t_sectors_srcunit_tex_op_write+red.sum"
+        fs = r.floors("sum")
+        assert abs(fs["xbar_write_bytes_per_clk_sm"] - 4.0) < 1e-9
+        assert abs(fs["xbar_total_bytes_per_clk_sm"] - 68.0) < 1e-9
+
+        # 2) Direct l1tex__m_l1tex2xbar_write_bytes.sum takes priority when present
+        p2 = Path(td) / "xbar_direct"
+        p2.mkdir()
+        _write_u1(p2 / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [2000, 2000]),
+            ("l1tex__m_l1tex2xbar_write_bytes.sum", 2, 2, 32.0, [0, 1], [150, 150]),       # 9,600 B -> 4.8 B/clk/SM
+            ("lts__t_sectors_srcunit_tex_op_write.sum", 2, 2, 1.0, [0, 1], [100, 100]),
+        ])
+        f2 = argus.open(p2, tag="cap").floors()
+        assert f2["xbar_write_metric"] == "l1tex__m_l1tex2xbar_write_bytes.sum"
+        assert abs(f2["xbar_write_bytes_per_clk_sm"] - 4.8) < 1e-9
+        assert abs(f2["xbar_total_bytes_per_clk_sm"] - 68.8) < 1e-9
+
+        # 3) Built-in pc_sass and pc_sass_by_role SQLite views (lazy, zero raw pc materialization!)
+        p3 = Path(td) / "pc_views"
+        p3.mkdir()
+        (p3 / "sass.txt").write_text(
+            "\tcode for sm_100a\n"
+            "\t\tFunction : kmin_w384\n"
+            "        /*0260*/                   IMAD R9, R9, UR4, R0 ;                   /* 0x0000000409097c24 */\n"
+            "                                                                            /* 0x002fca000f8e0200 */\n"
+            "        /*4800*/                   FFMA R9, R2, R5, 1 ;                     /* 0x3f80000002097423 */\n"
+            "                                                                            /* 0x000ff60000000005 */\n"
+        )
+        base = 0x7F0000200000
+        # 3 samples at 0x4800 (M, stall=4=wait across warps 8,9 & SMs 0,1) + 1 sample at 0x0260 (D, stall=8=long_scoreboard)
+        pkts = (
+            _make_pma_pkt(1064, _enc_sm100(base + 0x4800, 4, 8, 1) + _enc_sm100(base + 0x4800, 4, 9, 1))
+            + _make_pma_pkt(1110, _enc_sm100(base + 0x4800, 4, 8, 1) + _enc_sm100(base + 0x0260, 8, 8, 1))
+        )
+        (p3 / "cap_pma.bin").write_bytes(pkts)
+        (p3 / "cap_pc_r0.csv").write_text(
+            "pc_offset,reason,samples,crc,func\n"
+            f"{0x4800},wait,3,1,kmin_w384\n"
+            f"{0x0260},long_scoreboard,1,1,kmin_w384\n"
+        )
+        (p3 / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin_w384", "samples": 4}) + "\n")
+
+        r3 = argus.open(p3, tag="cap")
+        assert "pc_sass" in r3.schema() and "pc_sass_by_role" in r3.schema()
+        # PRAGMA table_info(pc_sass) works without loading raw pc
+        ti = r3.sql("PRAGMA table_info(pc_sass)")
+        assert [c["name"] for c in ti][:13] == [
+            "func", "pc_offset", "pc_hex", "role", "stall", "samples", "pct_of_func",
+            "inst", "ctl_stall", "ctl_yield", "ctl_wb", "ctl_rb", "ctl_wait_mask",
+        ]
+        assert r3._pc_cache is None
+
+        rows = r3.sql("SELECT * FROM pc_sass LIMIT 10")
+        assert len(rows) == 2
+        assert rows[0]["pc_hex"] == "0x4800" and rows[0]["samples"] == 3 and abs(rows[0]["pct_of_func"] - 75.0) < 1e-6
+        assert rows[0]["ctl_stall"] == 11 and rows[0]["inst"] == "FFMA R9, R2, R5, 1"
+        assert rows[1]["pc_hex"] == "0x0260" and rows[1]["samples"] == 1 and abs(rows[1]["pct_of_func"] - 25.0) < 1e-6
+        assert rows[1]["ctl_stall"] == 5 and rows[1]["ctl_wait_mask"] == 2
+        assert r3._pc_cache is None and "pc" not in r3._loaded_tables
+
+        # set_pc_roles invalidates pc_sass / pc_sass_by_role cleanly
+        r3.set_pc_roles({"D": [(0x0200, 0x1000)], "M": [(0x4000, 0x5000)]})
+        by_role = r3.sql("SELECT * FROM pc_sass_by_role")
+        assert [(x["role"], x["pc_hex"], x["pct_of_role"], x["pct_of_func"]) for x in by_role] == [
+            ("D", "0x0260", 100.0, 25.0),
+            ("M", "0x4800", 100.0, 75.0),
+        ]
+        assert r3._pc_cache is None and "pc" not in r3._loaded_tables
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1596,4 +1699,5 @@ if __name__ == "__main__":
     test_issue36_floors_sum_warm_l2_flush_env_and_manifest_chown()
     test_issue37_sass_ctrl_word_and_multi_interval_pc_roles()
     test_issue38_prefer_lts_read_for_l2_star_ratio_at_mc_mode_0()
+    test_issue39_xbar_write_rate_and_pc_sass_views()
     print("ALL argus-core unit tests PASSED!")
