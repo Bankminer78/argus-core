@@ -1121,6 +1121,143 @@ def test_issue32_l2_presets_and_run_floors():
         assert f0["range_idx"] == 0 and abs(f0["cmfu_active"] - 0.5) < 1e-9
 
 
+def test_issues_33_34_multi_range_floors_and_lazy_pc_agg():
+    """Issues #33 & #34: Run.floors('avg'/'median'/None)/floors_all() + CUPTI idle boundary + lazy pc / C pc_agg."""
+    from argus.pma import decode_pma, decode_pma_agg
+
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        # --- Issue #33: multi-range floors('avg', skip=1), floors('median'), floors(None), floors_all(), CUPTI idle window ---
+        p = Path(td) / "multi_floors"
+        p.mkdir()
+        sm_slots, tpc_slots, smsp_slots, dram_slots = [0, 1, 2, 3], [0, 1], list(range(16)), [0, 1]
+        # Range 0 = warmup (active=500, elapsed=900), Ranges 1 & 2 = steady state (active=1000/1200, elapsed=1500/1700)
+        configs = [
+            (0, [500, 500, 500, 500], [900, 900], [400] * 16, 100.0),
+            (1, [1000, 1000, 1000, 1000], [1500, 1500], [800] * 16, 300.0),
+            (2, [1000, 1000, 1000, 1200], [1700, 1700], [960] * 16, 360.0),
+        ]
+        launches = []
+        for rid, act, el, tc, wus in configs:
+            _write_u1(p / f"cap_units_r{rid}.bin", rid * 100, rid * 100 + 50, [
+                ("sm__cycles_elapsed.sum", 2, 2, 2.0, tpc_slots, el),
+                ("sm__cycles_active.sum", 4, 4, 1.0, sm_slots, act),
+                ("sm__pipe_tensor_cycles_active.sum", 16, 16, 1.0, smsp_slots, tc),
+                ("l1tex__m_xbar2l1tex_read_bytes.sum", 4, 4, 32.0, sm_slots, [100] * 4),
+                ("dram__bytes_read.sum", 2, 2, 32.0, dram_slots, [500, 500]),
+            ])
+            launches.append({"kind": "range", "range": rid, "kernel": "gemm", "samples": 1, "wall_us": wus})
+        (p / "cap_launches.jsonl").write_text("\n".join(json.dumps(x) for x in launches) + "\n")
+        (p / "manifest.json").write_text(json.dumps({"floors": {"d_star_bytes": 32000, "l2_star_bytes": 12800}}))
+
+        r = argus.open(p, tag="cap")
+        all_f = r.floors(None)
+        assert isinstance(all_f, list) and len(all_f) == 3
+        assert all_f == r.floors_all()
+        assert len(r.floors_all(skip=1)) == 2
+
+        # Check CUPTI boundary idle cycles & cmfu_slowest_sm vs cmfu_elapsed on range 1
+        f1 = all_f[1]
+        assert abs(f1["cmfu_slowest_sm"] - 0.8) < 1e-9
+        assert abs(f1["cmfu_slowest_active_sm"] - 0.8) < 1e-9
+        assert abs(f1["cmfu_elapsed"] - (3200.0 / 6000.0)) < 1e-9
+        assert abs(f1["cupti_boundary_idle_cycles"] - 500.0) < 1e-9
+
+        # Average across steady-state ranges (skip=1 -> ranges 1 & 2)
+        favg = r.floors("avg", skip=1)
+        assert isinstance(favg, dict) and favg["agg"] == "avg" and favg["num_ranges"] == 2
+        assert favg["range_indices"] == [1, 2]
+        assert abs(favg["cmfu_slowest_sm"] - 0.8) < 1e-9  # range 1 = 0.8, range 2 = 3840/(4*1200) = 0.8!
+        assert abs(favg["wall_us"] - 330.0) < 1e-9
+        fmed = r.floors("median")
+        assert isinstance(fmed, dict) and fmed["agg"] == "median" and fmed["num_ranges"] == 3
+        assert abs(fmed["wall_us"] - 300.0) < 1e-9
+
+        # --- Issue #34: lazy raw `pc` table + SQL alias safety (`FROM pc_agg pc`) + decode_pma_agg exactness ---
+        p2 = Path(td) / "pc_lazy"
+        p2.mkdir()
+        base = 0x7F00_1000_0000
+        # Mix align-resync + cross-packet 9B records across 2 SMs
+        recs_u0 = _enc_sm100(base + 0x00, 6, 4, 1) * 5 + _enc_sm100(base + 0x20, 8, 7, 1) * 3
+        recs_u1 = _enc_sm100(base + 0x20, 8, 7, 1) * 2 + _enc_sm100(base + 0x40, 17, 1, 0) * 4
+        # Split into odd-length payloads (14 + 27 + ...) to test carry-buffer & align handling
+        pkts = (
+            _make_pma_pkt(1064, recs_u0[:14], align=1)
+            + _make_pma_pkt(1064, recs_u0[14:41], align=0)
+            + _make_pma_pkt(1064, recs_u0[41:60], align=0)
+            + _make_pma_pkt(1064, recs_u0[60:], align=0)
+            + _make_pma_pkt(1065, recs_u1[:27], align=1)
+            + _make_pma_pkt(1065, recs_u1[27:], align=0)
+        )
+        pma_f = p2 / "cap_pma.bin"
+        pma_f.write_bytes(pkts)
+        (p2 / "cap_pc_r0.csv").write_text(
+            "pc_offset,reason,samples,crc,func\n0,wait,5,1,k_rms\n32,long_scoreboard,5,1,k_rms\n64,selected,4,1,k_rms\n"
+        )
+        (p2 / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "k_rms", "samples": 14}) + "\n")
+        (p2 / "sass.txt").write_text(
+            "code for sm_100a\nFunction : k_rms\n"
+            "/*0000*/ NOP ; /* 0x1 */\n"
+            "/*0020*/ LDG.E R0, [R2] ; /* 0x2 */\n"
+            "/*0040*/ FFMA R4, R0, R1, R4 ; /* 0x3 */\n"
+        )
+
+        # Verify decode_pma_agg matches decode_pma bit-for-bit (both C fast path if built and Python fallback)
+        raw_pc, raw_topo, raw_km = decode_pma(pma_f, cupti_csv=p2 / "cap_pc_r0.csv", kernel="k_rms")
+        for use_c in (False, True):
+            agg, agg_topo, agg_km, tot = decode_pma_agg(pma_f, cupti_csv=p2 / "cap_pc_r0.csv", kernel="k_rms", _use_c=use_c)
+            assert tot == len(raw_pc) == 14
+            assert agg_topo["sms_per_gpc"] == raw_topo["sms_per_gpc"] and agg_km == raw_km
+            got_map = {(int(x["sm_id"]), int(x["warp"]), int(x["pc_offset"]), int(x["stall_key"]), int(x["not_issued"])): int(x["samples"]) for x in agg}
+            exp_map: dict[tuple[int, int, int, int, int], int] = {}
+            for x in raw_pc:
+                k = (int(x["sm_id"]), int(x["warp"]), int(x["pc_offset"]), int(x["stall_key"]), int(x["not_issued"]))
+                exp_map[k] = exp_map.get(k, 0) + 1
+            assert got_map == exp_map
+
+        # Verify r.info(), sqlite_master, PRAGMA table_info(pc), and `FROM pc_agg pc LEFT JOIN sass s` NEVER load raw `pc`!
+        r2 = argus.open(p2, tag="cap")
+        info = r2.info()
+        assert info["pc_samples"] == 14 and info["raw_pma_packets"] == len(pkts) // 32
+        assert r2._pc_cache is None and "pc" not in r2._loaded_tables
+
+        # Alias `FROM pc_agg pc` must NOT trigger raw `pc` table!
+        rows = r2.sql(
+            "SELECT pc.pc_offset, s.op, SUM(pc.samples) AS n "
+            "FROM pc_agg pc LEFT JOIN sass s ON pc.func=s.func AND pc.pc_offset=s.pc_offset "
+            "GROUP BY pc.pc_offset, s.op ORDER BY pc.pc_offset"
+        )
+        assert rows == [
+            {"pc_offset": 0, "op": "NOP", "n": 5},
+            {"pc_offset": 32, "op": "LDG.E", "n": 5},
+            {"pc_offset": 64, "op": "FFMA", "n": 4},
+        ]
+        assert r2._pc_cache is None and "pc" not in r2._loaded_tables
+
+        # sqlite_master and PRAGMA table_info(pc) must NOT trigger raw `pc` table!
+        tbls = {row["name"] for row in r2.sql("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "pc" in tbls and "pc_agg" in tbls
+        pcols = [row["name"] for row in r2.sql("PRAGMA table_info(pc)")]
+        assert "seq" in pcols and "pc_offset" in pcols
+        assert r2._pc_cache is None and "pc" not in r2._loaded_tables
+
+        # Explicitly querying `FROM pc` populates raw `pc` lazily on demand!
+        cnt = r2.sql("SELECT COUNT(*) AS c FROM pc")[0]["c"]
+        assert cnt == 14 and "pc" in r2._loaded_tables and r2._pc_cache is not None
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1143,4 +1280,5 @@ if __name__ == "__main__":
     test_issues_29_30_label_roles_and_per_sm()
     test_issue31_dropped_metrics_surfacing_and_strict_mode()
     test_issue32_l2_presets_and_run_floors()
+    test_issues_33_34_multi_range_floors_and_lazy_pc_agg()
     print("ALL argus-core unit tests PASSED!")

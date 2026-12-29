@@ -10,7 +10,7 @@ import struct
 from pathlib import Path
 from typing import Any
 import numpy as np
-from .pma import decode_pma, raw_pma_packets
+from .pma import decode_pma, decode_pma_agg, raw_pma_packets
 from .lopdata import decode_units_bin, decode_lopdata_xor, stack_unit_series, UnitSeries
 
 _SASS_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(.+?)\s*;(?:\s*/\*\s*0x([0-9a-fA-F]+)\s*\*/)?")
@@ -91,11 +91,13 @@ class Run:
             cand = lf[0].name.replace("_launches.jsonl", "") if lf else (pf[0].name.replace("_pma.bin", "") if pf else "cap")
             self.tag = cand
         self._pc_cache: tuple[np.ndarray, dict, dict[int, str]] | None = None
+        self._pc_agg_cache: tuple[np.ndarray, dict, dict[int, str], int] | None = None
         self._sass_cache: list[dict[str, Any]] | None = None
         self._roles_override: list[dict[str, Any]] | None = None
         self._units_cache: dict[Path, UnitSeries] = {}
         self._db: sqlite3.Connection | None = None
         self._loaded_tables: set[str] = set()
+        self._schema_tables: set[str] = set()
 
     def launches(self) -> list[dict[str, Any]]:
         lf = self.dir / f"{self.tag}_launches.jsonl"
@@ -107,19 +109,23 @@ class Run:
         p = self.dir / f"{self.tag}_pma.bin"
         return raw_pma_packets(p) if p.exists() else np.empty((0, 32), dtype=np.uint8)
 
+    def _pc_decode_inputs(self) -> tuple[Path, list[Path], str, list[dict[str, Any]], set[int] | None]:
+        p = self.dir / f"{self.tag}_pma.bin"
+        csvs = _sorted_range_files(list(self.dir.glob(f"{self.tag}_pc_r*.csv")))
+        kernel = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+        sass_rows = self.sass()
+        if kernel and sass_rows:
+            matched_rows = [r for r in sass_rows if kernel in r["func"]]
+            use_rows = matched_rows if matched_rows else sass_rows
+        else:
+            use_rows = sass_rows
+        sass_offs: set[int] | None = {r["pc_offset"] for r in use_rows} if use_rows else None
+        return p, csvs, kernel, use_rows, sass_offs
+
     def pc(self) -> np.ndarray:
         """Return exact joint PC samples structured array (sm_id, gpc, tpc, warp, seq, pc, pc_offset, stall_key, not_issued)."""
         if self._pc_cache is None:
-            p = self.dir / f"{self.tag}_pma.bin"
-            csvs = _sorted_range_files(list(self.dir.glob(f"{self.tag}_pc_r*.csv")))
-            kernel = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
-            sass_rows = self.sass()
-            if kernel and sass_rows:
-                matched_rows = [r for r in sass_rows if kernel in r["func"]]
-                use_rows = matched_rows if matched_rows else sass_rows
-            else:
-                use_rows = sass_rows
-            sass_offs: set[int] | None = {r["pc_offset"] for r in use_rows} if use_rows else None
+            p, csvs, kernel, use_rows, sass_offs = self._pc_decode_inputs()
             self._pc_cache = (
                 decode_pma(p, arch=self.arch, cupti_csv=csvs or None,
                            kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None)
@@ -127,15 +133,32 @@ class Run:
             )
         return self._pc_cache[0]
 
+    def pc_agg(self) -> np.ndarray:
+        """Return stream-aggregated PC samples structured array without materializing the raw per-sample array."""
+        if self._pc_agg_cache is None:
+            p, csvs, kernel, use_rows, sass_offs = self._pc_decode_inputs()
+            self._pc_agg_cache = (
+                decode_pma_agg(p, arch=self.arch, cupti_csv=csvs or None,
+                               kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None)
+                if p.exists() else (np.empty(0), {}, {}, 0)
+            )
+        return self._pc_agg_cache[0]
+
     def stall_keymap(self) -> dict[int, str]:
-        if self._pc_cache is None:
-            self.pc()
-        return self._pc_cache[2] if self._pc_cache else {}
+        if self._pc_cache is not None:
+            return self._pc_cache[2]
+        if self._pc_agg_cache is None:
+            self.pc_agg()
+        return self._pc_agg_cache[2] if self._pc_agg_cache else {}
 
     def topology(self) -> dict[str, Any]:
-        if self._pc_cache is None:
-            self.pc()
-        base = dict(self._pc_cache[1]) if self._pc_cache else {}
+        if self._pc_cache is not None:
+            raw_topo = self._pc_cache[1]
+        else:
+            if self._pc_agg_cache is None:
+                self.pc_agg()
+            raw_topo = self._pc_agg_cache[1] if self._pc_agg_cache else {}
+        base = dict(raw_topo) if raw_topo else {}
         if not base:
             return base
         active_sms = int(base.get("num_sms", 0))
@@ -420,9 +443,10 @@ class Run:
         self._roles_override = norm
         if self._db is not None:
             for tbl in ("pc", "pc_agg", "roles"):
-                if tbl in self._loaded_tables:
+                if tbl in self._loaded_tables or tbl in self._schema_tables:
                     self._db.execute(f"DROP TABLE IF EXISTS {tbl}")
                     self._loaded_tables.discard(tbl)
+                    self._schema_tables.discard(tbl)
         return self
 
     def sass(self) -> list[dict[str, Any]]:
@@ -446,25 +470,93 @@ class Run:
         p = self.dir / "manifest.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
-    def floors(self, range_idx: int = -1, *, launch: int | None = None) -> dict[str, Any]:
-        """Return a normalized 3-floor summary dict for a captured launch (`range_idx=-1` = last launch).
-
-        Joins `manifest()['floors']` (when present) against captured `P=1` SM / L1TEX / LTS / DRAM counters,
-        computing `cmfu_active`, `cmfu_elapsed`, `cmfu_slowest_sm`, `skew`, `xbar_bytes_per_clk_sm`,
-        `d_star_ratio`, `l2_star_ratio`, and (when `@l2-miss` / `@l2-hit` counters are present)
-        eviction-priority `l2_miss_bytes` / `l2_hit_bytes` (`evict_last` = PERSISTING, `evict_normal`,
-        `evict_normal_demote`, `evict_first`, plus `dram_fill_device`).
-        """
-        idx = launch if launch is not None else range_idx
+    def _available_range_ids(self) -> list[int]:
         u_all = self.units()
-        s_all = self.samples()
-        rids: list[int] = []
         if u_all is not None and u_all.range_idx is not None and len(u_all.range_idx):
-            rids = sorted({int(x) for x in u_all.range_idx.tolist()})
-        elif s_all and "range" in s_all and len(s_all["range"]):
-            rids = sorted({int(x) for x in s_all["range"].tolist()})
-        else:
-            rids = sorted({int(r.get("range", 0)) for r in self.launches() if r.get("kind") in ("range", "pm")})
+            return sorted({int(x) for x in u_all.range_idx.tolist()})
+        s_all = self.samples()
+        if s_all and "range" in s_all and len(s_all["range"]):
+            return sorted({int(x) for x in s_all["range"].tolist()})
+        return sorted({int(r.get("range", 0)) for r in self.launches() if r.get("kind") in ("range", "pm")})
+
+    def floors_all(self, *, skip: int = 0) -> list[dict[str, Any]]:
+        """Return per-range `floors(rid)` dicts for every captured range (optionally skipping initial warmup ranges)."""
+        rids = self._available_range_ids()
+        if not rids:
+            raise FileNotFoundError(f"No samples or units data available in {self.dir}")
+        sel = rids[skip:] if skip > 0 else rids
+        return [self.floors(rid) for rid in sel]  # type: ignore[misc]
+
+    def floors(
+        self,
+        range_idx: int | str | None = -1,
+        *,
+        launch: int | None = None,
+        skip: int = 0,
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        """Return a normalized 3-floor summary dict (or list of dicts when `range_idx=None`).
+
+        Args:
+            range_idx:
+                - `int` (default `-1` = last launch): single captured range ID (negative indices index available ranges).
+                - `"avg"` / `"mean"` or `"median"`: aggregate across all captured ranges (after `skip` warmup ranges).
+                - `None`: return `list[dict]` across all captured ranges (equivalent to `floors_all(skip=skip)`).
+            launch: Explicit range index alias for `range_idx`.
+            skip: Number of initial warmup ranges to drop when aggregating (`"avg"`/`"median"`) or listing (`None`).
+
+        Cycle MFU notes (CUPTI AutoRange boundary on fast kernels):
+            - `cmfu_slowest_sm = tc_cycles_sm_sum / (num_sms * active_cycles_max_sm)` uses `sm__cycles_active.sum`
+              (NOT `sm__cycles_elapsed.sum`), making it the CUPTI-boundary-free end-to-end kernel Cycle MFU for
+              persistent kernels (equals `(tc_cycles_sm_sum / active_sms) / active_cycles_max_sm` when all SMs are
+              resident; `cmfu_slowest_active_sm` isolates active-SM skew when SMs are stranded).
+            - `cmfu_elapsed = tc_cycles_sm_sum / elapsed_cycles_sm_sum` includes CUPTI AutoRange prologue/epilogue
+              serialization idle clocks (`cupti_boundary_idle_cycles = elapsed_cycles_max_sm - active_cycles_max_sm`,
+              typically ~80-150 us on B200) where 0 warps are resident, depressing `cmfu_elapsed` on sub-ms kernels.
+        """
+        if launch is None and range_idx is None:
+            return self.floors_all(skip=skip)
+
+        if launch is None and isinstance(range_idx, str):
+            mode = range_idx.lower().strip()
+            if mode not in ("avg", "mean", "median"):
+                raise ValueError(f"Unknown range_idx aggregation {range_idx!r}; expected int, None, 'avg', 'mean', or 'median'")
+            rows = self.floors_all(skip=skip)
+            if not rows:
+                raise ValueError(f"No ranges remaining after skip={skip} in {self.dir}")
+            agg_fn = np.mean if mode in ("avg", "mean") else np.median
+            agg_out: dict[str, Any] = {
+                "agg": "avg" if mode in ("avg", "mean") else "median",
+                "num_ranges": len(rows),
+                "range_indices": [int(r["range_idx"]) for r in rows],
+            }
+            kernels = [r["kernel"] for r in rows if "kernel" in r]
+            if kernels:
+                agg_out["kernel"] = kernels[0] if len(set(kernels)) == 1 else kernels
+            skip_keys = {"range_idx", "kernel", "manifest_floors", "l2_star_metric", "l2_miss_bytes", "l2_hit_bytes"}
+            all_keys = list(dict.fromkeys(k for r in rows for k in r.keys()))
+            for k in all_keys:
+                if k in skip_keys:
+                    continue
+                vals = [r[k] for r in rows if k in r and isinstance(r[k], (int, float)) and not isinstance(r[k], bool)]
+                if vals:
+                    agg_out[k] = float(agg_fn(vals))
+            for nested in ("l2_miss_bytes", "l2_hit_bytes"):
+                sub_dicts = [r[nested] for r in rows if isinstance(r.get(nested), dict)]
+                if sub_dicts:
+                    sub_keys = list(dict.fromkeys(sk for sd in sub_dicts for sk in sd.keys()))
+                    agg_out[nested] = {
+                        sk: float(agg_fn([sd[sk] for sd in sub_dicts if sk in sd]))
+                        for sk in sub_keys
+                    }
+            for meta_k in ("l2_star_metric", "manifest_floors"):
+                for r in rows:
+                    if meta_k in r:
+                        agg_out[meta_k] = r[meta_k]
+                        break
+            return agg_out
+
+        idx = launch if launch is not None else int(range_idx)  # type: ignore[arg-type]
+        rids = self._available_range_ids()
         if not rids:
             raise FileNotFoundError(f"No samples or units data available in {self.dir}")
         if idx < 0:
@@ -555,6 +647,12 @@ class Run:
             denom_max = active_max_sm if (active_max_sm and active_max_sm > 0) else elapsed_max_sm
             if denom_max and denom_max > 0:
                 out["cmfu_slowest_sm"] = tc_sum / (float(num_sms) * denom_max)
+        if tc_sum is not None and active_sm is not None and active_max_sm and active_max_sm > 0:
+            act_n = int(np.count_nonzero(active_sm > 0))
+            if act_n > 0:
+                out["cmfu_slowest_active_sm"] = (tc_sum / float(act_n)) / active_max_sm
+        if elapsed_max_sm is not None and active_max_sm is not None:
+            out["cupti_boundary_idle_cycles"] = max(0.0, elapsed_max_sm - active_max_sm)
         if active_sm is not None and active_max_sm and active_max_sm > 0:
             nz = active_sm[active_sm > 0]
             out["skew"] = (1.0 - float(nz.mean()) / active_max_sm) if len(nz) else 0.0
@@ -694,13 +792,21 @@ class Run:
         u = self.units()
         s = self.samples()
         mstat = self._metrics_status()
+        pma_p = self.dir / f"{self.tag}_pma.bin"
+        raw_pkts = int(pma_p.stat().st_size // 32) if pma_p.exists() else 0
+        if self._pc_cache is not None:
+            pc_n = int(len(self._pc_cache[0]))
+        else:
+            if self._pc_agg_cache is None and pma_p.exists():
+                self.pc_agg()
+            pc_n = int(self._pc_agg_cache[3]) if self._pc_agg_cache else 0
         return {
             "dir": str(self.dir),
             "tag": self.tag,
             "capture": self._meta,
             "launches": self.launches(),
-            "raw_pma_packets": int(len(self.raw_pma())),
-            "pc_samples": int(len(self.pc())),
+            "raw_pma_packets": raw_pkts,
+            "pc_samples": pc_n,
             "topology": {k: v for k, v in self.topology().items() if not k.startswith("unit_to_")},
             "sample_rows": int(len(next(iter(s.values()), []))) if s else 0,
             "sample_metrics": [k for k in s.keys() if k not in ("idx", "range", "t_start_ns", "t_end_ns")],
@@ -808,7 +914,8 @@ class Run:
         self._loaded_tables.add(name)
 
         if name == "launches":
-            con.execute("CREATE TABLE launches(kind TEXT, range_idx INT, kernel TEXT, samples INT, wall_us REAL)")
+            con.execute("CREATE TABLE IF NOT EXISTS launches(kind TEXT, range_idx INT, kernel TEXT, samples INT, wall_us REAL)")
+            self._schema_tables.add("launches")
             con.executemany(
                 "INSERT INTO launches VALUES (?,?,?,?,?)",
                 [(r.get("kind",""), r.get("range",0), r.get("kernel",""), r.get("samples",0), r.get("wall_us",0.0)) for r in self.launches()],
@@ -819,9 +926,10 @@ class Run:
             off_to_fn, def_fn = self._pc_off_to_fn()
             uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
             con.execute(
-                "CREATE TABLE pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, "
+                "CREATE TABLE IF NOT EXISTS pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, "
                 "pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT, role TEXT)"
             )
+            self._schema_tables.add("pc")
             if len(pc):
                 sk_list = pc["stall_key"].tolist()
                 off_list = pc["pc_offset"].tolist()
@@ -842,45 +950,17 @@ class Run:
                             sk_list, stalls, pc["not_issued"].tolist(), funcs, roles,
                         ),
                     )
-            con.execute("CREATE INDEX idx_pc_func_off ON pc(func, pc_offset)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_pc_func_off ON pc(func, pc_offset)")
         elif name == "pc_agg":
-            pc = self.pc()
+            u_pc = self.pc_agg()
             km = self.stall_keymap()
             off_to_fn, def_fn = self._pc_off_to_fn()
             con.execute(
-                "CREATE TABLE pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, "
+                "CREATE TABLE IF NOT EXISTS pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, "
                 "pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT, role TEXT)"
             )
-            if len(pc):
-                sm_a = pc["sm_id"]
-                off_a = pc["pc_offset"]
-                wp_a = pc["warp"]
-                sk_a = pc["stall_key"]
-                ni_a = pc["not_issued"]
-                off_min = int(off_a.min())
-                off_span = int(off_a.max()) - off_min
-                if off_span < (1 << 40) and int(sm_a.min()) >= 0 and int(sm_a.max()) < 1024:
-                    keys = (
-                        ((off_a - off_min).astype(np.uint64) << np.uint64(23))
-                        | (sm_a.astype(np.uint64) << np.uint64(13))
-                        | (wp_a.astype(np.uint64) << np.uint64(7))
-                        | (sk_a.astype(np.uint64) << np.uint64(1))
-                        | ni_a.astype(np.uint64)
-                    )
-                    _, first_idx, counts = np.unique(keys, return_index=True, return_counts=True)
-                else:
-                    key_dt = np.dtype([
-                        ("sm_id", np.int16), ("warp", np.uint8), ("pc_offset", np.int64),
-                        ("stall_key", np.uint8), ("not_issued", np.uint8),
-                    ])
-                    karr = np.empty(len(pc), dtype=key_dt)
-                    karr["sm_id"] = sm_a
-                    karr["warp"] = wp_a
-                    karr["pc_offset"] = off_a
-                    karr["stall_key"] = sk_a
-                    karr["not_issued"] = ni_a
-                    _, first_idx, counts = np.unique(karr, return_index=True, return_counts=True)
-                u_pc = pc[first_idx]
+            self._schema_tables.add("pc_agg")
+            if len(u_pc):
                 u_sk = u_pc["stall_key"].tolist()
                 u_off = u_pc["pc_offset"].tolist()
                 u_stalls = [km.get(k, f"k{k}") for k in u_sk]
@@ -896,17 +976,18 @@ class Run:
                         zip(
                             u_pc["sm_id"].tolist(), u_pc["slot"].tolist(), u_pc["die"].tolist(),
                             u_pc["warp"].tolist(), u_funcs, u_off, u_sk, u_stalls,
-                            u_pc["not_issued"].tolist(), counts.tolist(), u_roles,
+                            u_pc["not_issued"].tolist(), u_pc["samples"].tolist(), u_roles,
                         ),
                     )
-            con.execute("CREATE INDEX idx_pc_agg_func_off ON pc_agg(func, pc_offset)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_pc_agg_func_off ON pc_agg(func, pc_offset)")
         elif name == "samples":
             s = self.samples()
             if s:
                 cols = list(s.keys())
                 safe = [re.sub(r"[^A-Za-z0-9_]", "_", c) for c in cols]
                 col_ddl = ", ".join(f'"{sc}" {"INT" if c in ("idx","range","t_start_ns","t_end_ns") else "REAL"}' for c, sc in zip(cols, safe))
-                con.execute(f"CREATE TABLE samples({col_ddl})")
+                con.execute(f"CREATE TABLE IF NOT EXISTS samples({col_ddl})")
+                self._schema_tables.add("samples")
                 ph = ",".join("?" * len(cols))
                 col_lists = [s[c].tolist() for c in cols]
                 con.executemany(f"INSERT INTO samples VALUES ({ph})", zip(*col_lists))
@@ -914,9 +995,10 @@ class Run:
             u = self.units()
             dies = 2 if self._is_dual_die(u) else 1
             con.execute(
-                "CREATE TABLE units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, "
+                "CREATE TABLE IF NOT EXISTS units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, "
                 "scale REAL, exact INT, dies INT, unit_domain TEXT, per_sm_divisor REAL)"
             )
+            self._schema_tables.add("units_meta")
             if u:
                 con.executemany(
                     "INSERT INTO units_meta VALUES (?,?,?,?,?,?,?,?,?)",
@@ -926,7 +1008,8 @@ class Run:
         elif name == "units":
             u = self.units()
             dual_die = self._is_dual_die(u)
-            con.execute("CREATE TABLE units(seg INT, range_idx INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)")
+            con.execute("CREATE TABLE IF NOT EXISTS units(seg INT, range_idx INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)")
+            self._schema_tables.add("units")
             if u:
                 r_arr = u.range_idx if u.range_idx is not None else np.zeros(len(u.t_start_ns), dtype=np.int64)
                 for ci, c in enumerate(u.counters):
@@ -956,13 +1039,15 @@ class Run:
                         ),
                     )
         elif name == "sass":
-            con.execute("CREATE TABLE sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
+            con.execute("CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
+            self._schema_tables.add("sass")
             con.executemany("INSERT INTO sass VALUES (?,?,?,?,?)",
                             [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"]) for r in self.sass()])
-            con.execute("CREATE INDEX idx_sass_func_off ON sass(func, pc_offset)")
-            con.execute("CREATE INDEX idx_sass_off ON sass(pc_offset)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_sass_func_off ON sass(func, pc_offset)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_sass_off ON sass(pc_offset)")
         elif name == "op_marks":
-            con.execute("CREATE TABLE op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)")
+            con.execute("CREATE TABLE IF NOT EXISTS op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)")
+            self._schema_tables.add("op_marks")
             marks = self.op_marks()
             if marks:
                 con.executemany(
@@ -1038,7 +1123,7 @@ class Run:
         if not cols:
             return
         ddl = ", ".join(f'"{c}" {t}' for c, t in cols)
-        con.execute(f"CREATE TABLE {table}({ddl})")
+        con.execute(f"CREATE TABLE IF NOT EXISTS {table}({ddl})")
         ph = ",".join("?" * len(cols))
         hcols = hex_int_cols or set()
         out_rows = []
@@ -1142,23 +1227,92 @@ class Run:
 
     _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors", "roles")
 
-    def _build_db(self, tables: set[str] | None = None) -> sqlite3.Connection:
+    _FIXED_TABLE_DDL: dict[str, str] = {
+        "launches": "CREATE TABLE IF NOT EXISTS launches(kind TEXT, range_idx INT, kernel TEXT, samples INT, wall_us REAL)",
+        "pc": "CREATE TABLE IF NOT EXISTS pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT, role TEXT)",
+        "pc_agg": "CREATE TABLE IF NOT EXISTS pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT, role TEXT)",
+        "units_meta": "CREATE TABLE IF NOT EXISTS units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, scale REAL, exact INT, dies INT, unit_domain TEXT, per_sm_divisor REAL)",
+        "units": "CREATE TABLE IF NOT EXISTS units(seg INT, range_idx INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)",
+        "sass": "CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)",
+        "op_marks": "CREATE TABLE IF NOT EXISTS op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)",
+    }
+
+    def _ensure_table_schema(self, con: sqlite3.Connection, name: str) -> None:
+        """Create table DDL without populating millions of rows (used by sqlite_master / PRAGMA table_info)."""
+        if name in self._schema_tables or name in self._loaded_tables:
+            return
+        if name in self._FIXED_TABLE_DDL:
+            con.execute(self._FIXED_TABLE_DDL[name])
+            self._schema_tables.add(name)
+            return
+        sch = self.schema()
+        cols = sch.get(name)
+        if not cols:
+            return
+        if name == "samples":
+            col_ddl = ", ".join(f'"{c}" {"INT" if c in ("idx","range","t_start_ns","t_end_ns") else "REAL"}' for c in cols)
+            con.execute(f"CREATE TABLE IF NOT EXISTS samples({col_ddl})")
+            self._schema_tables.add("samples")
+        else:
+            # Tiny manifest-backed tables (ops, tensors, floors, roles)
+            self._load_table(con, name)
+            self._schema_tables.add(name)
+
+    @staticmethod
+    def _referenced_sql_tables(query: str) -> tuple[set[str], set[str]]:
+        """Return `(data_tables, schema_only_tables)` referenced by SQL `query`.
+
+        Avoids false-matching table aliases (e.g. `FROM pc_agg pc`) or column names (e.g. `SELECT pc`)
+        so querying `pc_agg` never eagerly materializes the raw multi-million-row `pc` SQLite table.
+        """
+        cleaned = re.sub(r"--[^\n]*", " ", query)
+        cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.S)
+        cleaned = re.sub(r"'(?:''|[^'])*'", " '' ", cleaned)
+        ql = cleaned.lower()
+
+        all_set = set(Run._ALL_TABLES)
+        data_tables: set[str] = set()
+        schema_tables: set[str] = set()
+
+        for m in re.finditer(r"table_info\s*\(\s*[\"'`\[]?([a-z_][a-z0-9_]*)[\"'`\]]?\s*\)", query.lower()):
+            if m.group(1) in all_set:
+                schema_tables.add(m.group(1))
+
+        for m in re.finditer(r"\b(?:from|join|into|update)\s+[\"'`\[]?([a-z_][a-z0-9_]*)[\"'`\]]?", ql):
+            t = m.group(1)
+            if t in all_set:
+                data_tables.add(t)
+
+        stop = "where|group|order|having|limit|union|intersect|except|join|left|right|inner|outer|cross|on|using|set|values"
+        for m in re.finditer(r"\bfrom\s+([^;()]+)", ql):
+            parts = re.split(rf"\b(?:{stop})\b", m.group(1), maxsplit=1)[0]
+            for item in parts.split(","):
+                toks = re.findall(r"[\"'`\[]?([a-z_][a-z0-9_]*)[\"'`\]]?", item)
+                if toks and toks[0] in all_set:
+                    data_tables.add(toks[0])
+
+        if "sqlite_master" in ql or "sqlite_schema" in ql:
+            schema_tables.update(all_set - data_tables)
+
+        return data_tables, schema_tables
+
+    def _build_db(self, tables: set[str] | None = None, *, schema_only: set[str] | None = None) -> sqlite3.Connection:
         if self._db is None:
             self._db = sqlite3.connect(":memory:")
             self._db.row_factory = sqlite3.Row
+        if schema_only:
+            for t in self._ALL_TABLES:
+                if t in schema_only and (tables is None or t not in tables):
+                    self._ensure_table_schema(self._db, t)
         want = self._ALL_TABLES if tables is None else [t for t in self._ALL_TABLES if t in tables]
         for t in want:
             self._load_table(self._db, t)
         return self._db
 
     def sql(self, query: str) -> list[dict[str, Any]]:
-        """Run any SQL query over pc, samples, units, units_meta, sass, launches, ops, tensors (lazy-loaded)."""
-        ql = query.lower()
-        if "sqlite_master" in ql or "sqlite_schema" in ql:
-            con = self._build_db(None)
-        else:
-            toks = set(re.findall(r"[a-z_][a-z0-9_]*", ql))
-            con = self._build_db(toks & set(self._ALL_TABLES))
+        """Run any SQL query over pc_agg, pc, samples, units, units_meta, sass, launches, ops, tensors (lazy-loaded)."""
+        data_t, schema_t = self._referenced_sql_tables(query)
+        con = self._build_db(data_t, schema_only=schema_t)
         cur = con.execute(query)
         return [dict(r) for r in cur.fetchall()]
 
