@@ -110,19 +110,18 @@ class Run:
         """Return exact joint PC samples structured array (sm_id, gpc, tpc, warp, seq, pc, pc_offset, stall_key, not_issued)."""
         if self._pc_cache is None:
             p = self.dir / f"{self.tag}_pma.bin"
-            csvs = sorted(self.dir.glob(f"{self.tag}_pc_r*.csv"))
+            csvs = _sorted_range_files(list(self.dir.glob(f"{self.tag}_pc_r*.csv")))
             kernel = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
             sass_rows = self.sass()
             if kernel and sass_rows:
-                matched_offs = {r["pc_offset"] for r in sass_rows if kernel in r["func"]}
-                sass_offs: set[int] | None = matched_offs if matched_offs else {r["pc_offset"] for r in sass_rows}
-            elif sass_rows:
-                sass_offs = {r["pc_offset"] for r in sass_rows}
+                matched_rows = [r for r in sass_rows if kernel in r["func"]]
+                use_rows = matched_rows if matched_rows else sass_rows
             else:
-                sass_offs = None
+                use_rows = sass_rows
+            sass_offs: set[int] | None = {r["pc_offset"] for r in use_rows} if use_rows else None
             self._pc_cache = (
-                decode_pma(p, arch=self.arch, cupti_csv=csvs[0] if csvs else None,
-                           kernel=kernel, sass_offsets=sass_offs)
+                decode_pma(p, arch=self.arch, cupti_csv=csvs or None,
+                           kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None)
                 if p.exists() else (np.empty(0), {}, {})
             )
         return self._pc_cache[0]
@@ -668,10 +667,8 @@ class Run:
                 )
 
     @staticmethod
-    def _create_dynamic_table(con: sqlite3.Connection, table: str, rows: list[dict[str, Any]],
-                              base_cols: list[tuple[str, str]], *, default_id: bool = False,
-                              hex_int_cols: set[str] | None = None) -> None:
-        """Create a SQLite table preserving `base_cols` PLUS all extra scalar columns found in `rows`."""
+    def _infer_dynamic_cols(rows: list[dict[str, Any]], base_cols: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Infer SQLite (col_name, col_type) list preserving `base_cols` plus extra scalar columns in `rows`."""
         cols: list[tuple[str, str]] = list(base_cols)
         seen = {c for c, _ in cols}
         extra_types: dict[str, str] = {}
@@ -695,6 +692,14 @@ class Run:
                         extra_types[k] = "TEXT"
         for k in extra_order:
             cols.append((k, extra_types[k]))
+        return cols
+
+    @staticmethod
+    def _create_dynamic_table(con: sqlite3.Connection, table: str, rows: list[dict[str, Any]],
+                              base_cols: list[tuple[str, str]], *, default_id: bool = False,
+                              hex_int_cols: set[str] | None = None) -> None:
+        """Create a SQLite table preserving `base_cols` PLUS all extra scalar columns found in `rows`."""
+        cols = Run._infer_dynamic_cols(rows, base_cols)
         if not cols:
             return
         ddl = ", ".join(f'"{c}" {t}' for c, t in cols)
@@ -725,6 +730,79 @@ class Run:
             out_rows.append(tuple(vals))
         if out_rows:
             con.executemany(f"INSERT INTO {table} VALUES ({ph})", out_rows)
+
+    _FIXED_TABLE_SCHEMAS: dict[str, list[str]] = {
+        "launches": ["kind", "range_idx", "kernel", "samples", "wall_us"],
+        "pc": ["sm_id", "slot", "die", "unit", "gpc", "tpc", "seq", "pkt_idx",
+               "pc", "pc_offset", "warp", "smsp", "stall_key", "stall", "not_issued", "func", "role"],
+        "pc_agg": ["sm_id", "slot", "die", "warp", "func", "pc_offset", "stall_key", "stall", "not_issued", "samples", "role"],
+        "units_meta": ["counter_idx", "metric", "num_units", "max_recs", "scale", "exact", "dies", "unit_domain", "per_sm_divisor"],
+        "units": ["seg", "range_idx", "t_start_ns", "t_end_ns", "counter_idx", "metric", "unit_idx", "slot", "die", "raw_val", "val"],
+        "sass": ["func", "pc_offset", "op", "text", "hex"],
+        "op_marks": ["sm_id", "op_id", "t_ns", "pm0", "pm1", "pm2", "pm3"],
+    }
+
+    def schema(self) -> dict[str, list[str]]:
+        """Return `{table_name: [column_names...]}` for all SQLite tables queryable via `run.sql(...)`.
+
+        Introspects CSV headers and `manifest.json` without eagerly materializing large raw `pc`/`units` tables.
+        """
+        out: dict[str, list[str]] = {
+            "launches": list(self._FIXED_TABLE_SCHEMAS["launches"]),
+            "pc": list(self._FIXED_TABLE_SCHEMAS["pc"]),
+            "pc_agg": list(self._FIXED_TABLE_SCHEMAS["pc_agg"]),
+        }
+        sfiles: list[Path] = []
+        for pat in (f"{self.tag}_pm_r*.csv", f"{self.tag}_range_r*.csv"):
+            sfiles.extend(self.dir.glob(pat))
+        sfiles = _sorted_range_files(sfiles)
+        if sfiles:
+            raw_cols: list[str] = []
+            for sf in sfiles:
+                with sf.open(newline="") as f:
+                    hdr = next(csv.reader(f), [])
+                for c in hdr:
+                    if c not in raw_cols:
+                        raw_cols.append(c)
+            if raw_cols:
+                if len(sfiles) == 1:
+                    ordered = list(raw_cols) + (["range"] if "range" not in raw_cols else [])
+                else:
+                    ordered = ["idx", "range"] + [c for c in raw_cols if c not in ("idx", "range")]
+                out["samples"] = [re.sub(r"[^A-Za-z0-9_]", "_", c) for c in ordered]
+        for t in ("units_meta", "units", "sass", "op_marks"):
+            out[t] = list(self._FIXED_TABLE_SCHEMAS[t])
+        man = self.manifest()
+        if isinstance(man, dict):
+            if "ops" in man and isinstance(man["ops"], list):
+                cols = self._infer_dynamic_cols(
+                    man["ops"],
+                    [("id", "TEXT"), ("name", "TEXT"), ("kind", "TEXT"),
+                     ("t_start_ns", "INT"), ("t_end_ns", "INT"), ("pc_start", "INT"), ("pc_end", "INT")],
+                )
+                if cols:
+                    out["ops"] = [c for c, _ in cols]
+            if "tensors" in man and isinstance(man["tensors"], list):
+                cols = self._infer_dynamic_cols(
+                    man["tensors"],
+                    [("name", "TEXT"), ("addr", "INT"), ("size_bytes", "INT"), ("role", "TEXT")],
+                )
+                if cols:
+                    out["tensors"] = [c for c, _ in cols]
+            if "floors" in man:
+                raw_f = man["floors"]
+                f_rows = [raw_f] if isinstance(raw_f, dict) else (list(raw_f) if isinstance(raw_f, list) else [])
+                cols = self._infer_dynamic_cols(f_rows, [])
+                if cols:
+                    out["floors"] = [c for c, _ in cols]
+            if "roles" in man and isinstance(man["roles"], list):
+                cols = self._infer_dynamic_cols(
+                    man["roles"],
+                    [("name", "TEXT"), ("pc_start", "INT"), ("pc_end", "INT"), ("func", "TEXT")],
+                )
+                if cols:
+                    out["roles"] = [c for c, _ in cols]
+        return out
 
     _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors", "roles")
 

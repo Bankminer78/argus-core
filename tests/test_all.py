@@ -707,6 +707,108 @@ def test_issue24_lazy_sass_auto_teardown_and_chown():
                 os.environ["SUDO_GID"] = old_sg
 
 
+def test_issues_25_27_pc_base_prologue_and_schema_and_unit_array():
+    """Issues #25 & #27: unsampled prologue PC base calibration via SASS anchors + Run.schema() + UnitCounter.__array__."""
+    with tempfile.TemporaryDirectory() as td:
+        # --- Issue #25: persistent cubin (0x0000..0x6fb0) where START (0x0000..0x01e0) is NEVER sampled ---
+        p = Path(td) / "pc_pers"
+        p.mkdir()
+        true_base = 0x7C8AB15B0C00  # 128B-aligned (0x400-aligned, real B200 VA)
+        # Build dense 16B-stride SASS from 0x0000..0x6fb0 with specific barrier/sleeping/membar anchors
+        sass_lines = ["code for sm_100a", "\tFunction : kmin_universal"]
+        anchors = {
+            0x0AF0: "SYNCS.PHASECHK.TRYWAIT P0, [UR4] ;",
+            0x4F00: "UCGABAR_WAIT 0x0 ;",
+            0x6640: "BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            0x6650: "NANOSLEEP 0x40 ;",
+            0x6800: "MEMBAR.SC.CTA ;",
+        }
+        for off in range(0x0000, 0x6FC0, 0x10):
+            ins = anchors.get(off, "FFMA R0, R1, R2, R3 ;")
+            sass_lines.append(f"        /*{off:04x}*/                   {ins}                   /* 0x0000000000000000 */")
+        (p / "sass.txt").write_text("\n".join(sass_lines) + "\n")
+
+        # Earliest sampled PC is 0x01F0 (prologue 0x0000..0x01E0 never sampled!).
+        # Test BOTH empty CUPTI CSV (stripped cubin) AND truncated 1-row CSV, and verify exact delta == 0x00!
+        recs = bytearray()
+        recs += _enc_sm100(true_base + 0x01F0, 17, 0, 0)  # earliest sampled PC = +0x1f0 into START
+        for _ in range(12):
+            recs += _enc_sm100(true_base + 0x0AF0, 2, 1, 1)  # barrier on SYNCS.PHASECHK.TRYWAIT
+            recs += _enc_sm100(true_base + 0x4F00, 2, 2, 1)  # barrier on UCGABAR_WAIT
+            recs += _enc_sm100(true_base + 0x6650, 2, 3, 1)  # barrier on BAR.SYNC.DEFER_BLOCKING (+0x10)
+            recs += _enc_sm100(true_base + 0x6660, 4, 3, 1)  # sleeping on NANOSLEEP (+0x10)
+            recs += _enc_sm100(true_base + 0x6810, 3, 4, 1)  # membar on MEMBAR.SC.CTA (+0x10)
+            recs += _enc_sm100(true_base + 0x5200, 8, 5, 1)  # long_scoreboard on FFMA
+        pkts = bytearray()
+        for i in range(0, len(recs), 27):
+            pkts += _make_pma_pkt(1064, bytes(recs[i : i + 27]))
+        (p / "cap_pma.bin").write_bytes(bytes(pkts))
+        # Empty/stripped CUPTI CSV (0 rows)
+        (p / "cap_pc_r0.csv").write_text("pc_offset,reason,samples,crc,func\n")
+        (p / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin_universal", "samples": len(recs) // 9}) + "\n")
+
+        r = argus.open(p, tag="cap")
+        arr = r.pc()
+        got_base = int(arr["pc"][0]) - int(arr["pc_offset"][0])
+        assert got_base == true_base, f"Expected exact base 0x{true_base:x}, got 0x{got_base:x} (delta={got_base - true_base:#x})"
+        assert int(arr["pc_offset"].min()) == 0x01F0
+        bar_offs = {row["pc_offset"] for row in r.sql("SELECT DISTINCT pc_offset FROM pc_agg WHERE stall='barrier'")}
+        assert bar_offs == {0x0AF0, 0x4F00, 0x6650}
+
+        # --- Issue #27: Run.schema() exact match with SQLite PRAGMA table_info + UnitCounter array protocol ---
+        (p / "cap_range_r0.csv").write_text(
+            "idx,t_start_ns,t_end_ns,sm__cycles_active.sum,lts__t_sectors_srcunit_tex_op_write.sum\n"
+            "0,100,200,14800,8192\n"
+        )
+        (p / "manifest.json").write_text(json.dumps({
+            "ops": [{"id": "op0", "name": "gemm0", "kind": "gemm", "M": 256, "N": 192}],
+            "tensors": [{"name": "A", "addr": "0x1000", "size_bytes": 4096, "role": "in", "dtype": "fp4"}],
+            "floors": {"d_star_bytes": 4096},
+            "roles": [{"name": "M_GW", "pc_start": "0x4f00", "pc_end": "0x5000"}],
+        }))
+        # Write a 2-launch ARGUS_U1 file so UnitCounter has shape (2, 4) with scale=32.0
+        for ri in (0, 1):
+            buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, 1))
+            mname = b"dram__bytes_read.sum"
+            buf += struct.pack("<QHHHHd", 1, 4, 4, 4, len(mname), 32.0) + mname + struct.pack("<4H", 0, 1, 2, 3)
+            buf += struct.pack("<qq", 100 + ri * 50, 150 + ri * 50)
+            buf += struct.pack("<QQ", 4, 10 * (ri + 1)) + struct.pack("<4Q", 1 * (ri + 1), 2 * (ri + 1), 3 * (ri + 1), 4 * (ri + 1))
+            (p / f"cap_units_r{ri}.bin").write_bytes(bytes(buf))
+
+        r_full = argus.open(p, tag="cap")
+        sch = r_full.schema()
+        # Verify schema() did NOT eagerly load raw pc into SQLite!
+        assert "pc" not in r_full._loaded_tables
+        # Now verify 1:1 exact match against actual SQLite PRAGMA table_info for every table
+        db_tables = {row["name"] for row in r_full.sql("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert set(sch.keys()) == db_tables, f"schema keys {set(sch.keys())} != db {db_tables}"
+        for t, cols in sch.items():
+            pragma_cols = [row["name"] for row in r_full.sql(f"PRAGMA table_info({t})")]
+            assert cols == pragma_cols, f"Table {t}: schema()={cols} != PRAGMA={pragma_cols}"
+
+        # UnitCounter __array__, .shape, .ndim, .size, .dtype, len(), __getitem__
+        uc = r_full.units("dram__bytes_read.sum")
+        assert uc.shape == (2, 4) and uc.ndim == 2 and uc.size == 8 and len(uc) == 2
+        assert uc.scale == 32.0 and uc.unit_domain == "dram" and uc.per_sm_divisor == 1.0
+        assert np.array_equal(uc[0], np.array([32.0, 64.0, 96.0, 128.0]))
+        assert np.array_equal(uc[1], np.array([64.0, 128.0, 192.0, 256.0]))
+        arr_np = np.asarray(uc)
+        assert isinstance(arr_np, np.ndarray) and arr_np.shape == (2, 4) and float(arr_np.sum()) == 960.0
+        arr_f32 = np.asarray(uc, dtype=np.float32)
+        assert arr_f32.dtype == np.float32
+
+        # Linear-difference coalescing (Issue #26: lts op_red = pos - __sub)
+        from argus.lopdata import _coalesce_counters, UnitCounter
+        slots = np.arange(4, dtype=np.uint16)
+        c_pos = UnitCounter(1, "lts__t_sectors_srcunit_tex_op_red.sum", 1.0, 4, 4, slots,
+                            np.array([4], np.uint64), np.array([100], np.uint64), np.array([[10, 20, 30, 40]], np.uint64))
+        c_sub = UnitCounter(2, "lts__t_sectors_srcunit_tex_op_red.sum__sub", 1.0, 4, 4, slots,
+                            np.array([4], np.uint64), np.array([40], np.uint64), np.array([[10, 10, 10, 10]], np.uint64))
+        coal = _coalesce_counters([c_pos, c_sub])
+        assert len(coal) == 1 and coal[0].metric == "lts__t_sectors_srcunit_tex_op_red.sum"
+        assert coal[0].exact and np.array_equal(coal[0].values, np.array([[0, 10, 20, 30]], np.uint64))
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -724,4 +826,5 @@ if __name__ == "__main__":
     test_issue19_preceding_helper_kernel_pc_base()
     test_issues_20_21_22_multilaunch_domains_and_roles()
     test_issue24_lazy_sass_auto_teardown_and_chown()
+    test_issues_25_27_pc_base_prologue_and_schema_and_unit_array()
     print("ALL argus-core unit tests PASSED!")

@@ -257,118 +257,285 @@ def _extract_9b_records(pkts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
             np.concatenate(seq_chunks), np.concatenate(pkt_chunks))
 
 
+_SASS_ANCHOR_PREFIXES: dict[str, tuple[str, ...]] = {
+    "barrier": ("BAR", "BSYNC", "WARPSYNC", "SYNCS", "UCGABAR", "CGA_BAR", "DEPBAR", "MBAR"),
+    "sleeping": ("NANOSLEEP",),
+    "membar": ("MEMBAR", "FENCE", "ERRBAR", "CCTL"),
+}
+
+
+def _build_sass_stall_anchors(sass_rows: list[dict] | None) -> dict[str, set[int]]:
+    """Map hardware PMA stall reasons to SASS pc_offsets that trigger them.
+
+    On Hopper (sm_90) and Blackwell (sm_100/120), BAR.SYNC.DEFER_BLOCKING, NANOSLEEP, and MEMBAR
+    advance the warp PC so the stall sample is attributed to `pc_offset + 0x10` (or `pc_offset`
+    for blocking barriers/SYNCS), giving a unique structural fingerprint for pc_base calibration.
+    """
+    anchors: dict[str, set[int]] = {k: set() for k in _SASS_ANCHOR_PREFIXES}
+    if not sass_rows:
+        return anchors
+    for r in sass_rows:
+        op = str(r.get("op", "")).upper()
+        off = int(r["pc_offset"])
+        for stall_name, prefixes in _SASS_ANCHOR_PREFIXES.items():
+            if any(op.startswith(px) for px in prefixes):
+                anchors[stall_name].add(off)
+                anchors[stall_name].add(off + 0x10)
+    return anchors
+
+
+def _load_cupti_pc_data(
+    csv_paths: str | Path | list[Path] | tuple[Path, ...] | None,
+    kernel: str = "",
+) -> tuple[dict[int, int], dict[tuple[int, str], int]]:
+    """Return ({pc_offset: samples}, {(pc_offset, reason): samples}) across all CUPTI pc_r*.csv files."""
+    if not csv_paths:
+        return {}, {}
+    paths = [Path(csv_paths)] if isinstance(csv_paths, (str, Path)) else [Path(p) for p in csv_paths]
+    all_pc: dict[int, int] = collections.Counter()
+    filt_pc: dict[int, int] = collections.Counter()
+    all_st: dict[tuple[int, str], int] = collections.Counter()
+    filt_st: dict[tuple[int, str], int] = collections.Counter()
+    for p in paths:
+        if not p.exists():
+            continue
+        with open(p, newline="") as f:
+            for row in csv.DictReader(f):
+                off = int(row["pc_offset"])
+                samp = int(row["samples"])
+                reason = (row.get("reason") or "").strip()
+                all_pc[off] += samp
+                if reason:
+                    all_st[(off, reason)] += samp
+                if kernel and kernel in (row.get("func") or ""):
+                    filt_pc[off] += samp
+                    if reason:
+                        filt_st[(off, reason)] += samp
+    if filt_pc:
+        return dict(filt_pc), dict(filt_st)
+    return dict(all_pc), dict(all_st)
+
+
 def _load_cupti_pc_offsets(csv_path: str | Path, kernel: str = "") -> dict[int, int]:
     """Return {pc_offset: total_samples} from CUPTI's pc_r*.csv (filtered to `kernel` when matched)."""
-    all_counts: dict[int, int] = collections.Counter()
-    filt_counts: dict[int, int] = collections.Counter()
-    with open(csv_path, newline="") as f:
-        for row in csv.DictReader(f):
-            off = int(row["pc_offset"])
-            samp = int(row["samples"])
-            all_counts[off] += samp
-            if kernel and kernel in (row.get("func") or ""):
-                filt_counts[off] += samp
-    return dict(filt_counts) if filt_counts else dict(all_counts)
+    pc_counts, _ = _load_cupti_pc_data(csv_path, kernel=kernel)
+    return pc_counts
 
 
-def _calibrate_pc_base(pcs: np.ndarray, cupti_counts: dict[int, int],
-                       sass_offsets: set[int] | None = None) -> int:
-    """Find exact virtual-address base so (pc - base) matches CUPTI's pc_offset distribution.
+def _calibrate_pc_base(
+    pcs: np.ndarray,
+    cupti_counts: dict[int, int],
+    sass_offsets: set[int] | None = None,
+    *,
+    stalls: np.ndarray | None = None,
+    keymap: dict[int, str] | None = None,
+    cupti_stalls: dict[tuple[int, str], int] | None = None,
+    sass_rows: list[dict] | None = None,
+) -> int:
+    """Find exact virtual-address base so (pc - base) matches CUPTI's pc_offset & SASS structure.
 
-    Handles both:
-    - Stripped / hand-assembled cubins where CUPTI CSV is truncated to the prologue (Issue #7).
-    - Preceding helper-kernel tail packets (e.g. k_l2_flush loaded below --kernel) that make
-      min(pcs) lower than the target kernel's true base (Issue #19).
+    Handles:
+    - Stripped / hand-assembled cubins where CUPTI CSV is empty or truncated (Issue #7).
+    - Preceding helper-kernel tail packets loaded below --kernel (Issue #19).
+    - Persistent warp-specialized cubins where the pc=0x0000 prologue was never sampled (Issue #25),
+      by sweeping 16 B-aligned prologue shifts and correlating PMA barrier/sleeping/membar stalls
+      against SASS BAR/SYNCS/UCGABAR/NANOSLEEP/MEMBAR opcodes and CUPTI (pc_offset, stall) counts.
     """
     if len(pcs) == 0:
         return 0
+    if sass_offsets is None and sass_rows:
+        sass_offsets = {int(r["pc_offset"]) for r in sass_rows}
+
     uniq_pcs, counts = np.unique(pcs, return_counts=True)
     total_samples = int(len(pcs))
     pc_min = int(uniq_pcs[0])
+    uniq_list = uniq_pcs.tolist()
+    cnt_list = counts.tolist()
+    pma_pc_frac = {p: c / total_samples for p, c in zip(uniq_list, cnt_list)}
 
-    # Identify code-cluster starts (jumps >= 64 B or 128 B-aligned PCs) so helper kernels below
-    # the target kernel cannot crowd out the target kernel's prologue PC candidates.
+    # Build per-(pc, stall_name) PMA counts when stalls + keymap are available
+    pma_stall_frac: dict[tuple[int, str], float] = {}
+    anchor_pma: dict[str, list[tuple[int, int]]] = {k: [] for k in _SASS_ANCHOR_PREFIXES}
+    anchor_tot = 0
+    if stalls is not None and keymap is not None and len(stalls) == len(pcs):
+        keys = (pcs.astype(np.uint64) << np.uint64(8)) | stalls.astype(np.uint64)
+        u_keys, u_cnts = np.unique(keys, return_counts=True)
+        u_p = (u_keys >> np.uint64(8)).tolist()
+        u_s = (u_keys & np.uint64(0xFF)).tolist()
+        u_c = u_cnts.tolist()
+        for p, sk, c in zip(u_p, u_s, u_c):
+            sname = keymap.get(sk, "")
+            if sname:
+                pma_stall_frac[(p, sname)] = c / total_samples
+                if sname in anchor_pma:
+                    anchor_pma[sname].append((p, c))
+                    anchor_tot += c
+        for sname in anchor_pma:
+            anchor_pma[sname].sort(key=lambda kv: -kv[1])
+
+    sass_anchors = _build_sass_stall_anchors(sass_rows)
+    has_sass_anchors = anchor_tot > 0 and any(bool(sass_anchors[k]) and bool(anchor_pma[k]) for k in _SASS_ANCHOR_PREFIXES)
+
+    # Identify code-cluster starts (jumps >= 64 B or 128 B-aligned PCs)
     cluster_starts: list[int] = [pc_min]
     if len(uniq_pcs) > 1:
         gaps = np.flatnonzero(np.diff(uniq_pcs) >= 64) + 1
         cluster_starts.extend(int(uniq_pcs[i]) for i in gaps[:32])
     aligned_pcs = [int(p) for p in uniq_pcs if (int(p) & 0x7F) == 0][:32]
 
-    if not cupti_counts:
-        if sass_offsets:
-            max_sass = max(sass_offsets)
-            cands = list(dict.fromkeys(cluster_starts + aligned_pcs + [int(p) & ~0x7F for p in cluster_starts]))
-            best_b, best_sc = pc_min, (-1, -1, -1)
-            for b in cands:
-                if b < 0:
-                    continue
-                in_range = int(counts[uniq_pcs >= b].sum())
-                if in_range * 2 < total_samples:
-                    continue
-                in_s = 0
-                for p, cnt in zip(uniq_pcs.tolist(), counts.tolist()):
-                    off = p - b
-                    if 0 <= off <= max_sass and off in sass_offsets:
-                        in_s += cnt
-                sc = (in_s, 1 if (b & 0x7F) == 0 else 0, in_range)
-                if sc > best_sc:
-                    best_sc, best_b = sc, b
-            return best_b
+    max_sass = max(sass_offsets) if sass_offsets else -1
+    cand_bases: list[int] = []
+    seen_cands: set[int] = set()
+
+    def _add_cand(b: int) -> None:
+        if b >= 0 and b not in seen_cands:
+            seen_cands.add(b)
+            cand_bases.append(b)
+
+    # 1. CUPTI (raw_pc - cupti_offset) pairs
+    if cupti_counts:
+        top_idx = np.argsort(counts)[::-1][:12]
+        raw_cands = list(dict.fromkeys(
+            [int(uniq_pcs[i]) for i in top_idx]
+            + [int(p) for p in uniq_pcs[:8]]
+            + cluster_starts[:8]
+            + aligned_pcs[:8]
+        ))
+        cup_cands = list(dict.fromkeys(
+            [c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:12]]
+            + sorted(cupti_counts.keys())[:8]
+        ))
+        for r_pc in raw_cands:
+            for c_off in cup_cands:
+                _add_cand(r_pc - c_off)
+
+    # 2. Direct SASS stall-anchor pairing (locks exact base even for arbitrarily long unsampled prologues)
+    if has_sass_anchors:
+        for sname in _SASS_ANCHOR_PREFIXES:
+            a_offs = sorted(sass_anchors[sname])
+            if not a_offs or not anchor_pma[sname]:
+                continue
+            for r_pc, _ in anchor_pma[sname][:4]:
+                for a_off in a_offs[:64]:
+                    _add_cand(r_pc - a_off)
+
+    # 3. 16 B-aligned prologue-skip sweep below cluster_starts when SASS stall anchors can disambiguate delta
+    if sass_offsets and has_sass_anchors:
+        sweep = min(0x1000, max_sass + 1)
+        for delta in range(0, sweep, 0x10):
+            _add_cand(pc_min - delta)
+        for cs in cluster_starts[:6]:
+            cs_al = cs & ~0x7F
+            for delta in range(0, min(0x800, max_sass + 1), 0x80):
+                _add_cand(cs_al - delta)
+    for cs in cluster_starts:
+        _add_cand(cs)
+        _add_cand(cs & ~0x7F)
+    for ap in aligned_pcs:
+        _add_cand(ap)
+
+    if not cand_bases:
         return pc_min
 
-    top_idx = np.argsort(counts)[::-1][:16]
-    raw_cands = list(dict.fromkeys(
-        [int(uniq_pcs[i]) for i in top_idx]
-        + [int(p) for p in uniq_pcs[:16]]
-        + cluster_starts
-        + aligned_pcs
-    ))
-    cup_cands = list(dict.fromkeys(
-        [c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:16]]
-        + sorted(cupti_counts.keys())[:16]
-    ))
+    # Precompute normalized CUPTI distributions & prefix sums for O(log U) in_range checks
     cup_set = set(cupti_counts.keys())
-    max_sass = max(sass_offsets) if sass_offsets else -1
-    uniq_list = uniq_pcs.tolist()
-    cnt_list = counts.tolist()
+    cup_tot = sum(cupti_counts.values()) if cupti_counts else 0
+    cup_pc_frac = {o: c / cup_tot for o, c in cupti_counts.items()} if cup_tot > 0 else {}
+    cst = cupti_stalls or {}
+    cst_tot = sum(cst.values()) if cst else 0
+    cup_st_frac = {k: c / cst_tot for k, c in cst.items()} if cst_tot > 0 else {}
+    cum_counts = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
 
-    best_base = pc_min
-    best_score: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
-    seen_bases: set[int] = set()
-    for r_pc in raw_cands:
-        for c_off in cup_cands:
-            base = r_pc - c_off
-            if base < 0 or base in seen_bases:
+    # Score every candidate base
+    scored: list[tuple[int, int, float, float, float, float, int, int]] = []
+    max_c_hits = 0
+    for base in cand_bases:
+        lo_i = int(np.searchsorted(uniq_pcs, base, side="left"))
+        in_range = total_samples - int(cum_counts[lo_i])
+        if in_range * 2 < total_samples:
+            continue
+        c_hits = 0
+        c_pc_ov = 0.0
+        in_sass = 0
+        for p, cnt in zip(uniq_list, cnt_list):
+            off = p - base
+            if off < 0:
                 continue
-            seen_bases.add(base)
-            # Require majority of samples to lie at pc >= base (allows stray lower-VA helper tail packets
-            # while rejecting spurious shifts into the middle of the hot loop).
-            in_range = int(counts[uniq_pcs >= base].sum())
-            if in_range * 2 < total_samples:
-                continue
-            hits = 0
-            weight = 0
-            in_sass = 0
-            for p, cnt in zip(uniq_list, cnt_list):
+            if cup_set and off in cup_set:
+                c_hits += 1
+                pf = pma_pc_frac[p]
+                cf = cup_pc_frac[off]
+                c_pc_ov += pf if pf < cf else cf
+            if sass_offsets is not None and off <= max_sass and off in sass_offsets:
+                in_sass += cnt
+        if c_hits > max_c_hits:
+            max_c_hits = c_hits
+
+        c_st_ov = 0.0
+        if cup_st_frac and pma_stall_frac and c_hits > 0:
+            for (p, sname), pf in pma_stall_frac.items():
                 off = p - base
-                if off < 0:
+                if off >= 0:
+                    cf = cup_st_frac.get((off, sname))
+                    if cf is not None:
+                        c_st_ov += pf if pf < cf else cf
+
+        s_anch = 0.0
+        if has_sass_anchors:
+            matched_anch = 0
+            for sname, pcs_cnt in anchor_pma.items():
+                aset = sass_anchors[sname]
+                if not aset:
                     continue
-                if off in cup_set:
-                    hits += 1
-                    weight += cupti_counts[off]
-                if sass_offsets is not None and off <= max_sass and off in sass_offsets:
-                    in_sass += cnt
-            aligned = 1 if (base & 0x7F) == 0 else 0
-            score = (hits, weight, in_sass, aligned, in_range)
-            if score > best_score:
-                best_score, best_base = score, base
-    return best_base
+                for p, cnt in pcs_cnt:
+                    if (p - base) in aset:
+                        matched_anch += cnt
+            s_anch = matched_anch / anchor_tot
+
+        in_sass_frac = (in_sass / total_samples) if sass_offsets else 0.0
+        aligned = 1 if (base & 0x7F) == 0 else 0
+        scored.append((base, c_hits, c_st_ov, c_pc_ov, s_anch, in_sass_frac, aligned, in_range))
+
+    if not scored:
+        return pc_min
+
+    # When CUPTI has a rich multi-PC match (>= 3 matched offsets), combine stall+PC overlap with SASS anchors;
+    # otherwise SASS stall anchors lead (when present), followed by CUPTI hits, in-SASS coverage, and 128 B alignment.
+    if max_c_hits >= 3:
+        best = max(
+            scored,
+            key=lambda x: (
+                round(x[2] * 1000) + round(x[3] * 1000) + round(x[4] * 250) + round(x[5] * 200),
+                x[1],
+                x[6],
+                x[7],
+                x[0],
+            ),
+        )
+    else:
+        best = max(
+            scored,
+            key=lambda x: (
+                round(x[4] * 1000),
+                x[1],
+                round(x[3] * 1000),
+                round(x[5] * 1000),
+                x[6],
+                x[7],
+                x[0],
+            ),
+        )
+    return best[0]
 
 
-def decode_pma(pma_path: str | Path, arch: str = "auto",
-               cupti_csv: str | Path | None = None,
-               kernel: str = "",
-               sass_offsets: set[int] | None = None) -> tuple[np.ndarray, dict, dict[int, str]]:
+def decode_pma(
+    pma_path: str | Path,
+    arch: str = "auto",
+    cupti_csv: str | Path | list[Path] | None = None,
+    kernel: str = "",
+    sass_offsets: set[int] | None = None,
+    sass_rows: list[dict] | None = None,
+) -> tuple[np.ndarray, dict, dict[int, str]]:
     """Decode raw PMA packets into a structured PC_DTYPE array, topology dict, and stall keymap.
 
     arch: "sm_90", "sm_100", "sm_120", or "auto" (distinguishes sm_120 vs sm_90/100 from b8 bits).
@@ -408,8 +575,12 @@ def decode_pma(pma_path: str | Path, arch: str = "auto",
         smsp = np.full(n, -1, dtype=np.int8)
         not_issued = ((b8 >> 6) & 1).astype(np.uint8)
 
-    cupti_counts = _load_cupti_pc_offsets(cupti_csv, kernel=kernel) if cupti_csv and Path(cupti_csv).exists() else {}
-    base = _calibrate_pc_base(pc, cupti_counts, sass_offsets=sass_offsets)
+    km = KEYMAPS.get(arch, SM100_KEYMAP)
+    cupti_counts, cupti_stalls = _load_cupti_pc_data(cupti_csv, kernel=kernel)
+    base = _calibrate_pc_base(
+        pc, cupti_counts, sass_offsets=sass_offsets,
+        stalls=stall, keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
+    )
 
     out = np.empty(n, dtype=PC_DTYPE)
     u2sm = topo["unit_to_sm"]

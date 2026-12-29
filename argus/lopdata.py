@@ -68,30 +68,81 @@ class UnitCounter:
     def exact(self) -> bool:
         return bool(np.all(self.raw_values.sum(axis=1) == self.block_sum))
 
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.values.shape
+
+    @property
+    def ndim(self) -> int:
+        return self.values.ndim
+
+    @property
+    def size(self) -> int:
+        return self.values.size
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self.values.dtype
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __getitem__(self, idx):
+        return self.values[idx]
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        arr = self.values
+        if dtype is not None:
+            return np.asarray(arr, dtype=dtype)
+        if copy:
+            return arr.copy()
+        return arr
+
 
 def _coalesce_counters(raw_counters: list[UnitCounter]) -> list[UnitCounter]:
-    """Coalesce compound hardware sub-counters (e.g. l1tex read = lsu + tex + tma) sharing metric & unit layout."""
-    groups: dict[tuple, list[UnitCounter]] = {}
+    """Coalesce compound hardware sub-counters sharing metric & unit layout, including
+    additive groups (e.g. l1tex read = lsu + tex + tma) and linear differences
+    (e.g. lts op_red = pos - __sub)."""
+    groups: dict[tuple, list[tuple[int, UnitCounter]]] = {}
     order: list[tuple] = []
     for c in raw_counters:
-        key = (c.metric, c.num_units, c.scale, c.valid_slots.tobytes())
+        is_sub = c.metric.endswith("__sub") and "|" not in c.metric
+        base_m = c.metric[:-5] if is_sub else c.metric
+        key = (base_m, c.num_units, c.scale, c.valid_slots.tobytes())
         if key not in groups:
             groups[key] = []
             order.append(key)
-        groups[key].append(c)
+        groups[key].append((-1 if is_sub else 1, c))
     out: list[UnitCounter] = []
     for key in order:
+        base_m = key[0]
         grp = groups[key]
-        if len(grp) == 1:
-            out.append(grp[0])
-        else:
-            m0 = grp[0]
+        if len(grp) == 1 and grp[0][0] == 1:
+            out.append(grp[0][1])
+            continue
+        pos = [c for sgn, c in grp if sgn > 0]
+        neg = [c for sgn, c in grp if sgn < 0]
+        if not pos:
+            out.extend(neg)
+            continue
+        m0 = pos[0]
+        pos_rv = sum(c.raw_values for c in pos)
+        pos_bs = sum(c.block_sum for c in pos)
+        if not neg:
             out.append(UnitCounter(
-                hash=0, metric=m0.metric, scale=m0.scale,
+                hash=0, metric=base_m, scale=m0.scale,
                 num_units=m0.num_units, max_recs=m0.max_recs, valid_slots=m0.valid_slots,
-                block_count=m0.block_count,
-                block_sum=sum(c.block_sum for c in grp),
-                raw_values=sum(c.raw_values for c in grp),
+                block_count=m0.block_count, block_sum=pos_bs, raw_values=pos_rv,
+            ))
+        else:
+            neg_rv = sum(c.raw_values for c in neg)
+            neg_bs = sum(c.block_sum for c in neg)
+            diff_rv = np.where(pos_rv >= neg_rv, pos_rv - neg_rv, np.uint64(0))
+            diff_bs = np.where(pos_bs >= neg_bs, pos_bs - neg_bs, np.uint64(0))
+            out.append(UnitCounter(
+                hash=0, metric=base_m, scale=m0.scale,
+                num_units=m0.num_units, max_recs=m0.max_recs, valid_slots=m0.valid_slots,
+                block_count=m0.block_count, block_sum=diff_bs, raw_values=diff_rv,
             ))
     return out
 

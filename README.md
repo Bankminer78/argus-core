@@ -55,9 +55,10 @@ import argus
 
 run = argus.open("./cap_pm")
 run.info()                      # chip, launches, floorsweep, unit_counters (with unit_domain & per_sm_divisor)
+run.schema()                    # {table_name: [col_names...]} instant SQLite schema introspection (no eager pc load)
 pc = run.pc()                   # structured numpy array: sm_id, slot, die, gpc, tpc, warp (hw slot), seq, pc_offset, stall_key, not_issued
 s  = run.samples()              # dict[str, np.ndarray]: exact int64 idx/range/t_start_ns/t_end_ns + float64 metrics (stacks multi-launch r0..rN-1!)
-u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum", launch=0).values -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 hardware counts!
+u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum") supports .shape, [launch_idx], np.asarray(...) -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 counts!
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
 # Arbitrary SQL over lazy-loaded tables:
@@ -87,9 +88,10 @@ Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, na
 - **`%pm0..%pm7` scope:** Verified on B200 — `PM0..PM3` count the local SMSP; `PM4..PM7` count Bank B / SM.
 - **`sm__cycles_elapsed.sum` & SMSP normalization (`unit_domain` / `per_sm_divisor`):** Included in the default `P=1` `range` list (74 TPCs on B200, `scale=2.0`, `unit_domain="tpc"`, `per_sm_divisor=1.0`; per-SM elapsed cycles = `max(val) / 2.0`, total SM-cycles = `sum(val)`). Range `sm__pipe_tensor_cycles_active.sum` counts per-SMSP (`592` units on B200 -> `unit_domain="smsp"`, `per_sm_divisor=4.0`, so `cMFU = (tc / per_sm_divisor) / sm__cycles_elapsed.sum`), while PM `sm__pipe_tensor_cycles_active_realtime.sum` counts per-SM (`148` units -> `unit_domain="sm"`, `per_sm_divisor=1.0`). Essential on Blackwell asynchronous `TCGEN05` (`UTCQMMA.2CTA`) kernels where warps sleep in `TRYWAIT` while Tensor Cores execute asynchronously in TMEM.
 - **Cluster-stranding topology:** `run.topology()` reports both `num_sms_active` / `sms_per_gpc_active` (sampled SMs) and `num_sms_present` / `stranded_sms` (and `sms_per_gpc_present` / `stranded_per_gpc` when physical floorsweep is available from `units` or `manifest`), immediately exposing SMs stranded by `4CTA`/`8CTA` cluster packing.
-- **L2 read metrics (pre- vs post-TMA multicast):**
-  - `lts__t_sectors_srcunit_tex_op_read.sum` (184 LTS slices on B200, `× 32 B`, included in default `P=1` `range` list) measures **pre-multicast L2 TEX/TMA slice reads** (excludes L2 writes/atomics and reflects true 4CTA/8CTA TMA multicast L2 read savings). In `pm` sampling mode, the default `P=1` list includes `lts__t_sectors_srcunit_tex.sum` (the PM-sampling-supported TEX/TMA LTS slice counter).
-  - `l1tex__m_xbar2l1tex_read_bytes.sum` (148 SMs on B200) measures **post-fanout L1TEX ingress** (byte-exact for unicast without remote-die double-counting, but counts each multicast destination SM).
+- **L2 read, writeback, and TMA atomic/reduction metrics:**
+  - Default strict `P=1` `range` includes **`lts__t_sectors_srcunit_tex_op_read.sum`** (pre-multicast L2 TEX/TMA reads, `× 32 B`), **`lts__t_sectors_srcunit_tex_op_write.sum`** (L2 TEX/TMA store sectors for `UTMASTG`, `× 32 B`), and **`lts__t_sectors_srcunit_tex_op_red.sum`** (L2 TEX/TMA atomic/reduction sectors for `UTMAREDG.2D.ADD`, `× 32 B`), all 184 LTS slices per-unit exact in 1 pass. In `pm` sampling mode, the default `P=1` list includes `lts__t_sectors_srcunit_tex.sum`.
+  - `l1tex__m_xbar2l1tex_read_bytes.sum` (148 SMs on B200, default `P=1` `range`) measures **post-fanout L1TEX ingress** (byte-exact for unicast without remote-die double-counting, but counts each multicast destination SM).
+  - For **SMEM→XBAR TMA writeback port ceilings** (`l1tex__m_l1tex2xbar_write_bytes.sum`, which requires `P=2` on B200 due to L1TEX PM muxing), pass `--allow-replay --metrics sm__cycles_active.sum,l1tex__m_l1tex2xbar_write_bytes.sum,lts__t_sectors_srcunit_tex_op_write.sum,lts__t_sectors_srcunit_tex_op_red.sum` (or single-pass `l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_st.sum` / `l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_red.sum` when isolating TMA store/reduction traffic).
   - `lts__t_sectors.sum` includes reads, writes, and atomics.
 
 ---

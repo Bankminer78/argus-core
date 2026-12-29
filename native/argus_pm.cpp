@@ -186,7 +186,9 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
                 if (std::isfinite(base_vals[m]) && std::isfinite(vals[m])) {
                     double dv = vals[m] - base_vals[m];
                     jac[ci][m] = dv;
-                    if (dv < -1e-9) is_ratio[m] = true;
+                    // Ratio denominators produce small negative perturbations (O(1) on INIT_VAL=1000),
+                    // whereas linear differences (e.g. op_red = total - atom) produce large linear slopes (|dv| ~ IMP).
+                    if (dv < -1e-9 && std::fabs(dv) < 1e-3 * (double)IMP) is_ratio[m] = true;
                 }
             }
         }
@@ -204,7 +206,12 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
                 if (!is_ratio[m] && c.scale == 1.0) c.scale = dv / (double)IMP;
             } else if (dv < -1e-9) {
                 if (!c.metric.empty()) c.metric += "|";
-                c.metric += std::string(mptrs[m]) + "__denom";
+                if (!is_ratio[m] && std::fabs(dv) >= 1e-3 * (double)IMP) {
+                    c.metric += std::string(mptrs[m]) + "__sub";
+                    if (c.scale == 1.0) c.scale = std::fabs(dv) / (double)IMP;
+                } else {
+                    c.metric += std::string(mptrs[m]) + "__denom";
+                }
             }
         }
     }
@@ -380,7 +387,7 @@ static bool setup_pm(CUcontext ctx) {
     }
 
     std::string def_m = is_range
-        ? "sm__cycles_elapsed.sum,sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
+        ? "sm__cycles_elapsed.sum,sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors_srcunit_tex_op_write.sum,lts__t_sectors_srcunit_tex_op_red.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
         : "sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.sum,lts__t_sectors_srcunit_tex.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum";
     if (!build_config(is_range ? CUPTI_PROFILER_TYPE_RANGE_PROFILER : CUPTI_PROFILER_TYPE_PM_SAMPLING,
                       split_csv(env("ARGUS_METRICS", def_m.c_str())))) return false;
