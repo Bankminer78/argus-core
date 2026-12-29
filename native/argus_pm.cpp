@@ -22,6 +22,8 @@
 #include <cupti_profiler_host.h>
 #include <cupti_pmsampling.h>
 #include <cupti_range_profiler.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -37,6 +39,23 @@
 #include <vector>
 
 static std::string env(const char* k, const char* d) { const char* v = getenv(k); return v ? v : d; }
+static int alloc_global_range_idx(const std::string& dir, const std::string& tag, int fallback) {
+    mkdir(dir.c_str(), 0755);
+    char sp[512];
+    snprintf(sp, sizeof sp, "%s/.%s_seq", dir.c_str(), tag.c_str());
+    int fd = open(sp, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) return fallback;
+    flock(fd, LOCK_EX);
+    char buf[32] = {};
+    ssize_t nr = pread(fd, buf, sizeof(buf) - 1, 0);
+    int val = (nr > 0) ? atoi(buf) : 0;
+    char out[32];
+    int nw = snprintf(out, sizeof out, "%d\n", val + 1);
+    if (ftruncate(fd, 0) == 0 && pwrite(fd, out, (size_t)nw, 0) < 0) {}
+    flock(fd, LOCK_UN);
+    close(fd);
+    return val;
+}
 static std::vector<std::string> split_csv(const std::string& s) {
     std::vector<std::string> o; std::stringstream ss(s); std::string tok;
     while (std::getline(ss, tok, ',')) {
@@ -256,7 +275,7 @@ static void write_units_bin(const char* path,
 
 // ---- Injector state ----
 static std::string g_dir, g_tag, g_mode, g_kernel, g_chip, g_cur_kname;
-static int g_skip = 0, g_max = 32, g_seen = 0, g_cap = 0, g_cur_idx = -1;
+static int g_skip = 0, g_max = 32, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
 static bool g_gated = false, g_active = true, g_ready = false, g_tried = false, g_in_range = false;
 static bool g_save_cdi = false, g_allow_replay = false;
 static uint64_t g_interval_ns = 100;
@@ -330,6 +349,9 @@ static bool setup_pm(CUcontext ctx) {
     CUpti_Device_GetChipName_Params cn = {CUpti_Device_GetChipName_Params_STRUCT_SIZE}; cn.deviceIndex = 0;
     if (cuptiDeviceGetChipName(&cn) != CUPTI_SUCCESS) return false;
     g_chip = cn.pChipName;
+    CUdevice cur_dev = 0;
+    if (cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS)
+        cuDeviceGetAttribute(&g_sm_present, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cur_dev);
 
     auto log_err = [](const char* what, CUptiResult r) {
         const char* s = "?"; cuptiGetResultString(r, &s);
@@ -440,8 +462,8 @@ static void dump_range(int idx, const std::string& kn, double wall_us) {
         write_units_bin(upath, L, g_cdi_init, g_cdi, {t0_ns}, {t1_ns}, {0});
     }
     if (g_launchf) {
-        fprintf(g_launchf, "{\"kind\":\"range\",\"range\":%d,\"kernel\":\"%s\",\"samples\":1,\"wall_us\":%.1f,\"csv\":\"%s\",\"units\":\"%s\"}\n",
-                idx, kn.c_str(), wall_us, cpath, upath);
+        fprintf(g_launchf, "{\"kind\":\"range\",\"range\":%d,\"kernel\":\"%s\",\"samples\":1,\"wall_us\":%.1f,\"num_sms_present\":%d,\"csv\":\"%s\",\"units\":\"%s\"}\n",
+                idx, kn.c_str(), wall_us, g_sm_present, cpath, upath);
         fflush(g_launchf);
     }
     fprintf(stderr, "[argus-pm] range=%d kernel=%s mode=range wall_us=%.1f\n", idx, kn.c_str(), wall_us);
@@ -567,8 +589,8 @@ static void dump_pm(int idx, const std::string& kn, double wall_us) {
     unlink(segpath);
 
     if (g_launchf) {
-        fprintf(g_launchf, "{\"kind\":\"pm\",\"range\":%d,\"kernel\":\"%s\",\"interval_ns\":%llu,\"samples\":%zu,\"chunks\":%zu,\"overflow\":%d,\"truncated\":%d,\"wall_us\":%.1f,\"csv\":\"%s\",\"units\":\"%s\"}\n",
-                idx, kn.c_str(), (unsigned long long)g_interval_ns, all_ts.size(), chunks, any_ovf, truncated, wall_us, cpath, upath);
+        fprintf(g_launchf, "{\"kind\":\"pm\",\"range\":%d,\"kernel\":\"%s\",\"interval_ns\":%llu,\"samples\":%zu,\"chunks\":%zu,\"overflow\":%d,\"truncated\":%d,\"wall_us\":%.1f,\"num_sms_present\":%d,\"csv\":\"%s\",\"units\":\"%s\"}\n",
+                idx, kn.c_str(), (unsigned long long)g_interval_ns, all_ts.size(), chunks, any_ovf, truncated, wall_us, g_sm_present, cpath, upath);
         fflush(g_launchf);
     }
     fprintf(stderr, "[argus-pm] range=%d kernel=%s samples=%zu chunks=%zu ovf=%d trunc=%d wall_us=%.1f\n",
@@ -657,14 +679,14 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
                 CUpti_RangeProfiler_Start_Params st = {CUpti_RangeProfiler_Start_Params_STRUCT_SIZE}; st.pRangeProfilerObject = g_rp;
                 CUpti_RangeProfiler_PushRange_Params pr = {CUpti_RangeProfiler_PushRange_Params_STRUCT_SIZE}; pr.pRangeProfilerObject = g_rp; pr.pRangeName = kn;
                 if (cuptiRangeProfilerStart(&st) == CUPTI_SUCCESS && cuptiRangeProfilerPushRange(&pr) == CUPTI_SUCCESS) {
-                    g_in_range = true; g_cur_idx = idx; g_cur_kname = kn; g_cap++;
+                    g_in_range = true; g_cur_idx = alloc_global_range_idx(g_dir, g_tag, idx); g_cur_kname = kn; g_cap++;
                     g_t0 = std::chrono::steady_clock::now();
                 }
             }
         } else {
             CUpti_PmSampling_Start_Params st = {CUpti_PmSampling_Start_Params_STRUCT_SIZE}; st.pPmSamplingObject = g_pm;
             if (cuptiPmSamplingStart(&st) == CUPTI_SUCCESS) {
-                g_in_range = true; g_cur_idx = idx; g_cur_kname = kn; g_cap++;
+                g_in_range = true; g_cur_idx = alloc_global_range_idx(g_dir, g_tag, idx); g_cur_kname = kn; g_cap++;
                 g_t0 = std::chrono::steady_clock::now();
             }
         }

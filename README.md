@@ -54,20 +54,27 @@ ARGUS_MODE=pm ARGUS_OUT=./cap python3 -c "import argus.auto; ..."
 import argus
 
 run = argus.open("./cap_pm")
-run.info()                      # chip, launches, floorsweep, streams (alias for run.meta())
-pc = run.pc()                   # structured numpy array: sm_id, gpc, tpc, warp, seq, pc_offset, stall_key, not_issued
-s  = run.samples()              # exact int64 t_start_ns / t_end_ns + CUPTI metrics
-u  = run.units()                # UnitSeries (dict-like): run.units("dram__bytes_read.sum").values -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 hardware counts!
+run.info()                      # chip, launches, floorsweep, unit_counters (with unit_domain & per_sm_divisor)
+pc = run.pc()                   # structured numpy array: sm_id, slot, die, gpc, tpc, warp (hw slot), seq, pc_offset, stall_key, not_issued
+s  = run.samples()              # dict[str, np.ndarray]: exact int64 idx/range/t_start_ns/t_end_ns + float64 metrics (stacks multi-launch r0..rN-1!)
+u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum", launch=0).values -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 hardware counts!
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
-# Arbitrary SQL over pc_agg (fast pre-aggregated PC table), pc, samples, units, units_meta, sass, launches (+ ops, tensors, floors if --manifest supplied)
+# Arbitrary SQL over lazy-loaded tables:
+#   sass(func, pc_offset, op, text, hex)
+#   pc_agg(sm_id, slot, die, warp, func, pc_offset, stall_key, stall, not_issued, samples, role)
+#   pc(sm_id, slot, die, unit, gpc, tpc, seq, pkt_idx, pc, pc_offset, warp, smsp, stall_key, stall, not_issued, func, role)
+#   samples(idx, range, t_start_ns, t_end_ns, <metric_cols...>)
+#   units(seg, range_idx, t_start_ns, t_end_ns, counter_idx, metric, unit_idx, slot, die, raw_val, val)
+#   units_meta(counter_idx, metric, num_units, max_recs, scale, exact, dies, unit_domain, per_sm_divisor)
+#   launches(kind, range_idx, kernel, samples, wall_us)  |  op_marks(sm_id, op_id, t_ns, pm0..pm3)
 run.sql("SELECT unit_idx, SUM(val) AS cycles FROM units WHERE metric LIKE '%cycles_active%' GROUP BY unit_idx ORDER BY cycles DESC LIMIT 10")
-run.sql("SELECT p.pc_offset, p.stall, s.op, SUM(p.samples) n FROM pc_agg p LEFT JOIN sass s ON p.func=s.func AND p.pc_offset=s.pc_offset GROUP BY p.pc_offset, p.stall ORDER BY n DESC LIMIT 10")
+run.sql("SELECT p.role, p.pc_offset, p.stall, s.op, s.text, SUM(p.samples) n FROM pc_agg p LEFT JOIN sass s ON p.func=s.func AND p.pc_offset=s.pc_offset GROUP BY p.pc_offset, p.stall ORDER BY n DESC LIMIT 10")
 ```
 
 ### Optional Compiler Manifest (`--manifest plan.json`) & Device Op-Marks (`--op-marks`)
 
-Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, name, kind, t_start_ns, t_end_ns, pc_start, pc_end` + **any extra scalar compiler columns** such as `M, N, K, flops, n_mma`), `tensors` (`name, addr, size_bytes, role` + extra scalar columns), and `floors` (1-row table of compiler byte/cycle floors such as `d_star_dag_bytes, l2_star_dag_bytes, persist_arena_bytes`). For single-launch persistent megakernels, emit 32-byte `ArgusOpMark` records with `argus_mark_op(ring, idx, op_id)` from `native/argus_pm.cuh` and pass `--op-marks marks.bin` to expose `op_marks(sm_id, op_id, t_ns, pm0, pm1, pm2, pm3)` directly in SQL.
+Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, name, kind, t_start_ns, t_end_ns, pc_start, pc_end` + **any extra scalar compiler columns** such as `M, N, K, flops, n_mma`), `tensors` (`name, addr, size_bytes, role` + extra scalar columns), `floors` (1-row table of compiler byte/cycle floors such as `d_star_dag_bytes, l2_star_dag_bytes, persist_arena_bytes`), and `roles` (`[{name, pc_start, pc_end[, func]}]` — automatically populates `pc.role` and `pc_agg.role` in SQLite for warp-specialized cubins, where hardware `pc.warp` is the physical warp-slot ID rather than logical `SR_TID.X >> 5`). For single-launch persistent megakernels, emit 32-byte `ArgusOpMark` records with `argus_mark_op(ring, idx, op_id)` from `native/argus_pm.cuh` and pass `--op-marks marks.bin` to expose `op_marks(sm_id, op_id, t_ns, pm0, pm1, pm2, pm3)` directly in SQL.
 
 > **Note on timing under CUPTI Range/PM:** Synchronous CUPTI range/LOPDATA counter teardown runs inside the launch callback before post-launch `cudaEventRecord` completes, which can inflate in-app `cudaEventElapsedTime` by hundreds of milliseconds (e.g., `600-1500 ms` on a `1 ms` kernel). Always read `launches.wall_us` or `samples.t_start_ns`/`t_end_ns` for launch duration during active profiling.
 
@@ -78,7 +85,8 @@ Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, na
 - **Per-unit `LOPDATA` XOR:** Bit-exact `sum(unit_values) == block_sum == CUPTI` verified on B200 across all 148 SMs (exact 160-slot GPC floorsweep mask `[18,20,12,20,18,20,20,20]`), 592 SMSPs, 148 L1TEX, 184 LTS L2 slices, and 64 DRAM subpartitions — both Range Profiler and PM Sampling.
 - **Simultaneous capture:** CUPTI PC Sampling (`PM_AREA_PC_SAMPLER`) + RM SM-PM `%pm0..%pm7` (`PM_AREA_SMPC` only, `mode=pc+rm`) run simultaneously on the exact same B200 launch with zero sample loss. CUPTI PC Sampling + CUPTI PM Sampling contend on PMA channel 0 inside `libcupti` and should be run as sibling single-pass captures.
 - **`%pm0..%pm7` scope:** Verified on B200 — `PM0..PM3` count the local SMSP; `PM4..PM7` count Bank B / SM.
-- **`sm__cycles_elapsed.sum` (per-TPC elapsed cycles):** Included in the default `P=1` `range` list (74 TPCs on B200, `scale=2.0`, so per-SM elapsed cycles = `max(val) / 2.0` and total SM-cycles = `sum(val)`). Essential on Blackwell asynchronous `TCGEN05` (`UTCQMMA.2CTA`) kernels where warps sleep in `TRYWAIT` while Tensor Cores execute asynchronously in TMEM, causing `sm__cycles_active.sum` to undercount true elapsed cycles.
+- **`sm__cycles_elapsed.sum` & SMSP normalization (`unit_domain` / `per_sm_divisor`):** Included in the default `P=1` `range` list (74 TPCs on B200, `scale=2.0`, `unit_domain="tpc"`, `per_sm_divisor=1.0`; per-SM elapsed cycles = `max(val) / 2.0`, total SM-cycles = `sum(val)`). Range `sm__pipe_tensor_cycles_active.sum` counts per-SMSP (`592` units on B200 -> `unit_domain="smsp"`, `per_sm_divisor=4.0`, so `cMFU = (tc / per_sm_divisor) / sm__cycles_elapsed.sum`), while PM `sm__pipe_tensor_cycles_active_realtime.sum` counts per-SM (`148` units -> `unit_domain="sm"`, `per_sm_divisor=1.0`). Essential on Blackwell asynchronous `TCGEN05` (`UTCQMMA.2CTA`) kernels where warps sleep in `TRYWAIT` while Tensor Cores execute asynchronously in TMEM.
+- **Cluster-stranding topology:** `run.topology()` reports both `num_sms_active` / `sms_per_gpc_active` (sampled SMs) and `num_sms_present` / `stranded_sms` (and `sms_per_gpc_present` / `stranded_per_gpc` when physical floorsweep is available from `units` or `manifest`), immediately exposing SMs stranded by `4CTA`/`8CTA` cluster packing.
 - **L2 read metrics (pre- vs post-TMA multicast):**
   - `lts__t_sectors_srcunit_tex_op_read.sum` (184 LTS slices on B200, `× 32 B`, included in default `P=1` `range` list) measures **pre-multicast L2 TEX/TMA slice reads** (excludes L2 writes/atomics and reflects true 4CTA/8CTA TMA multicast L2 read savings). In `pm` sampling mode, the default `P=1` list includes `lts__t_sectors_srcunit_tex.sum` (the PM-sampling-supported TEX/TMA LTS slice counter).
   - `l1tex__m_xbar2l1tex_read_bytes.sum` (148 SMs on B200) measures **post-fanout L1TEX ingress** (byte-exact for unicast without remote-die double-counting, but counts each multicast destination SM).

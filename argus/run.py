@@ -11,9 +11,19 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 from .pma import decode_pma, raw_pma_packets
-from .lopdata import decode_units_bin, decode_lopdata_xor, UnitSeries
+from .lopdata import decode_units_bin, decode_lopdata_xor, stack_unit_series, UnitSeries
 
 _SASS_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(.+?)\s*;(?:\s*/\*\s*0x([0-9a-fA-F]+)\s*\*/)?")
+_RANGE_NUM_RE = re.compile(r"_r(\d+)$")
+
+
+def _range_num(p: Path) -> int:
+    m = _RANGE_NUM_RE.search(p.stem)
+    return int(m.group(1)) if m else 0
+
+
+def _sorted_range_files(paths: list[Path]) -> list[Path]:
+    return sorted(paths, key=lambda p: (_range_num(p), p.name))
 
 
 def parse_sass(path: str | Path) -> list[dict[str, Any]]:
@@ -119,52 +129,175 @@ class Run:
     def topology(self) -> dict[str, Any]:
         if self._pc_cache is None:
             self.pc()
-        return self._pc_cache[1] if self._pc_cache else {}
+        base = dict(self._pc_cache[1]) if self._pc_cache else {}
+        if not base:
+            return base
+        active_sms = int(base.get("num_sms", 0))
+        active_per_gpc = list(base.get("sms_per_gpc", []))
+        base["num_sms_active"] = active_sms
+        base["sms_per_gpc_active"] = active_per_gpc
 
-    def samples(self, range_idx: int | None = None) -> dict[str, np.ndarray]:
-        """Return exact-int64-timestamped aggregate metrics for a PM or Range capture."""
-        pats = [f"{self.tag}_pm_r*.csv", f"{self.tag}_range_r*.csv"]
+        # Derive physical chip floorsweep (sms_per_gpc_present / num_sms_present) from:
+        # 1) manifest["floorsweep"]["sms_per_gpc_present"], 2) SM LOPDATA valid_slots if units exist,
+        # 3) CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT recorded in launches.jsonl.
+        present_per_gpc: list[int] | None = None
+        man = self.manifest()
+        fs = man.get("floorsweep", {}) if isinstance(man, dict) else {}
+        if isinstance(fs, dict) and isinstance(fs.get("sms_per_gpc_present"), list):
+            present_per_gpc = [int(x) for x in fs["sms_per_gpc_present"]]
+        elif isinstance(man, dict) and isinstance(man.get("sms_per_gpc_present"), list):
+            present_per_gpc = [int(x) for x in man["sms_per_gpc_present"]]
+
+        if present_per_gpc is None:
+            slots_per_gpc = int(base.get("slots_per_gpc", 0))
+            max_gpcs = int(base.get("num_gpcs", 0))
+            u = self.units()
+            if u and slots_per_gpc > 0 and max_gpcs > 0:
+                sm_c = next((c for c in u.counters if c.unit_domain in ("sm", "l1tex") and len(c.valid_slots) > 0), None)
+                if sm_c is not None:
+                    counts = np.bincount(sm_c.valid_slots // slots_per_gpc, minlength=max_gpcs)
+                    present_per_gpc = [int(x) for x in counts[:max_gpcs]]
+
+        present_sms = 0
+        if present_per_gpc is not None:
+            present_sms = int(sum(present_per_gpc))
+        else:
+            for r in self.launches():
+                v = int(r.get("num_sms_present", 0) or 0)
+                if v > 0:
+                    present_sms = v
+                    break
+            if present_sms == 0:
+                present_sms = active_sms
+            if present_sms == active_sms and active_per_gpc:
+                present_per_gpc = list(active_per_gpc)
+
+        base["num_sms_present"] = present_sms
+        base["stranded_sms"] = max(0, present_sms - active_sms)
+        if present_per_gpc is not None:
+            base["sms_per_gpc_present"] = present_per_gpc
+            if len(present_per_gpc) == len(active_per_gpc):
+                base["stranded_per_gpc"] = [max(0, p - a) for p, a in zip(present_per_gpc, active_per_gpc)]
+        return base
+
+    def samples(self, range_idx: int | None = None, *, launch: int | None = None) -> dict[str, np.ndarray]:
+        """Return exact-int64-timestamped aggregate metrics as dict[str, np.ndarray].
+
+        Stacks all ranges `r0 .. r{N-1}` along axis 0 by default (adding a `range` int64 column),
+        or loads a single launch when `range_idx` / `launch` is specified.
+        """
+        if range_idx is None and launch is not None:
+            range_idx = launch
         files: list[Path] = []
-        for pat in pats:
-            files.extend(sorted(self.dir.glob(pat)))
+        for pat in (f"{self.tag}_pm_r*.csv", f"{self.tag}_range_r*.csv"):
+            files.extend(self.dir.glob(pat))
+        files = _sorted_range_files(files)
         if not files:
             return {}
         if range_idx is not None:
             for f in files:
-                if f.stem.endswith(f"_r{range_idx}"):
-                    return _read_samples_csv(f)
+                if _range_num(f) == range_idx:
+                    d = _read_samples_csv(f)
+                    if d:
+                        n = len(next(iter(d.values())))
+                        d["range"] = np.full(n, range_idx, dtype=np.int64)
+                    return d
             raise FileNotFoundError(f"No samples CSV for range {range_idx} in {self.dir}")
-        return _read_samples_csv(files[0])
+        if len(files) == 1:
+            d = _read_samples_csv(files[0])
+            if d:
+                n = len(next(iter(d.values())))
+                d["range"] = np.full(n, _range_num(files[0]), dtype=np.int64)
+            return d
 
-    def units(self, range_idx: int | str | None = None, *, metric: str | None = None) -> Any:
+        parts: list[tuple[int, dict[str, np.ndarray]]] = []
+        all_cols: list[str] = []
+        for f in files:
+            d = _read_samples_csv(f)
+            if not d:
+                continue
+            parts.append((_range_num(f), d))
+            for k in d.keys():
+                if k not in all_cols:
+                    all_cols.append(k)
+        if not parts:
+            return {}
+        out: dict[str, np.ndarray] = {}
+        total_rows = sum(len(next(iter(d.values()))) for _, d in parts)
+        out["idx"] = np.arange(total_rows, dtype=np.int64)
+        out["range"] = np.concatenate([np.full(len(next(iter(d.values()))), rid, dtype=np.int64) for rid, d in parts])
+        for col in all_cols:
+            if col in ("idx", "range"):
+                continue
+            is_int = col in ("t_start_ns", "t_end_ns")
+            chunks = []
+            for _, d in parts:
+                n = len(next(iter(d.values())))
+                if col in d:
+                    chunks.append(d[col])
+                else:
+                    chunks.append(np.zeros(n, dtype=np.int64) if is_int else np.full(n, np.nan, dtype=np.float64))
+            out[col] = np.concatenate(chunks)
+        return out
+
+    def units(self, range_idx: int | str | None = None, *, metric: str | None = None,
+              launch: int | None = None) -> Any:
         """Return UnitSight per-unit counter tensors (UnitSeries), or a single UnitCounter if given a metric name.
 
+        Stacks all ranges `r0 .. r{N-1}` along axis 0 by default (e.g. shape `(N, U)` for N range launches),
+        or selects a single launch when `range_idx` / `launch` is provided.
+
         Examples:
-            run.units()                          -> UnitSeries for first range
-            run.units(0) / run.units(range_idx=0)-> UnitSeries for range 0
-            run.units("sm__cycles_elapsed.sum")  -> UnitCounter for that metric
-            run.units(0, metric="dram__bytes_read.sum") -> UnitCounter for range 0
+            run.units()                                   -> stacked UnitSeries across all launches
+            run.units(0) / run.units(launch=0)            -> UnitSeries for launch 0
+            run.units("sm__cycles_elapsed.sum")           -> UnitCounter stacked across all launches
+            run.units("sm__cycles_elapsed.sum", launch=2) -> UnitCounter for launch 2
         """
         if isinstance(range_idx, str):
             metric = range_idx
-            range_idx = None
+            range_idx = launch
+        elif range_idx is None and launch is not None:
+            range_idx = launch
+
         series: UnitSeries | None = None
-        ufiles = sorted(self.dir.glob(f"{self.tag}_units_r*.bin"))
+        ufiles = _sorted_range_files(list(self.dir.glob(f"{self.tag}_units_r*.bin")))
         if ufiles:
-            target = ufiles[0]
             if range_idx is not None:
-                matches = [f for f in ufiles if f.stem.endswith(f"_r{range_idx}")]
+                matches = [f for f in ufiles if _range_num(f) == range_idx]
                 if not matches:
                     raise FileNotFoundError(f"No units file for range {range_idx}")
                 target = matches[0]
-            series = self._units_cache.get(target)
-            if series is None:
-                series = decode_units_bin(target)
-                self._units_cache[target] = series
+                series = self._units_cache.get(target)
+                if series is None:
+                    series = decode_units_bin(target)
+                    series.range_idx = np.full(len(series.t_start_ns), range_idx, dtype=np.int64)
+                    self._units_cache[target] = series
+            elif len(ufiles) == 1:
+                target = ufiles[0]
+                series = self._units_cache.get(target)
+                if series is None:
+                    series = decode_units_bin(target)
+                    series.range_idx = np.full(len(series.t_start_ns), _range_num(target), dtype=np.int64)
+                    self._units_cache[target] = series
+            else:
+                stack_key = self.dir / f"__stacked_{self.tag}_{len(ufiles)}"
+                series = self._units_cache.get(stack_key)
+                if series is None:
+                    decoded = []
+                    rids = []
+                    for f in ufiles:
+                        s_i = self._units_cache.get(f)
+                        if s_i is None:
+                            s_i = decode_units_bin(f)
+                            self._units_cache[f] = s_i
+                        decoded.append(s_i)
+                        rids.append(_range_num(f))
+                    series = stack_unit_series(decoded, rids)
+                    self._units_cache[stack_key] = series
         else:
             # Fallback: raw cdi_init/cdi_post pair
-            inits = sorted(self.dir.glob(f"{self.tag}_cdi_init_r*.bin"))
-            posts = sorted(self.dir.glob(f"{self.tag}_cdi_post_r*.bin"))
+            inits = _sorted_range_files(list(self.dir.glob(f"{self.tag}_cdi_init_r*.bin")))
+            posts = _sorted_range_files(list(self.dir.glob(f"{self.tag}_cdi_post_r*.bin")))
             if inits and posts:
                 target = posts[0]
                 series = self._units_cache.get(target)
@@ -226,11 +359,12 @@ class Run:
             "pc_samples": int(len(self.pc())),
             "topology": {k: v for k, v in self.topology().items() if not k.startswith("unit_to_")},
             "sample_rows": int(len(next(iter(s.values()), []))) if s else 0,
-            "sample_metrics": [k for k in s.keys() if k not in ("idx", "t_start_ns", "t_end_ns")],
+            "sample_metrics": [k for k in s.keys() if k not in ("idx", "range", "t_start_ns", "t_end_ns")],
             "unit_counters": [
                 {"metric": c.metric, "num_units": c.num_units, "max_recs": c.max_recs,
                  "segments": int(c.raw_values.shape[0]),
-                 "scale": c.scale if math.isfinite(c.scale) else 1.0, "exact": c.exact}
+                 "scale": c.scale if math.isfinite(c.scale) else 1.0,
+                 "unit_domain": c.unit_domain, "per_sm_divisor": c.per_sm_divisor, "exact": c.exact}
                 for c in (u.counters if u else [])
             ],
             "sass_instructions": len(self.sass()),
@@ -256,6 +390,42 @@ class Run:
             if len(uniq) == 1:
                 def_fn = next(iter(uniq))
         return off_to_fn, def_fn
+
+    def _role_ranges(self) -> list[tuple[str, int, int, str, bool]]:
+        """Parse optional `manifest['roles']` PC ranges into (name, pc_start, pc_end, func, inclusive_end)."""
+        raw = self.manifest().get("roles", [])
+        if not isinstance(raw, list) or not raw:
+            return []
+        parsed: list[tuple[str, int, int, str]] = []
+        for r in raw:
+            if not isinstance(r, dict) or "pc_start" not in r or "pc_end" not in r:
+                continue
+            ps = int(r["pc_start"], 0) if isinstance(r["pc_start"], str) else int(r["pc_start"])
+            pe = int(r["pc_end"], 0) if isinstance(r["pc_end"], str) else int(r["pc_end"])
+            parsed.append((str(r.get("name", "")), ps, pe, str(r.get("func", ""))))
+        starts = {ps for _, ps, _, _ in parsed}
+        return [(nm, ps, pe, fn, pe not in starts) for nm, ps, pe, fn in parsed]
+
+    def _map_roles(self, offsets: list[int], funcs: Any) -> Any:
+        ranges = self._role_ranges()
+        if not ranges:
+            return itertools.repeat("")
+        cache: dict[tuple[int, str], str] = {}
+        out: list[str] = []
+        for off, fn in zip(offsets, funcs):
+            key = (off, fn)
+            hit = cache.get(key)
+            if hit is None:
+                hit = ""
+                for nm, ps, pe, rfn, incl in ranges:
+                    if rfn and rfn not in fn:
+                        continue
+                    if (ps <= off <= pe) if incl else (ps <= off < pe):
+                        hit = nm
+                        break
+                cache[key] = hit
+            out.append(hit)
+        return out
 
     def _is_dual_die(self, u: UnitSeries | None) -> bool:
         if self.topology().get("dies", 1) == 2:
@@ -297,7 +467,7 @@ class Run:
             uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
             con.execute(
                 "CREATE TABLE pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, "
-                "pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT)"
+                "pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT, role TEXT)"
             )
             if len(pc):
                 sk_list = pc["stall_key"].tolist()
@@ -308,14 +478,15 @@ class Run:
                     funcs: Any = itertools.repeat(single_fn)
                 else:
                     funcs = [off_to_fn.get(o, def_fn) for o in off_list]
+                roles = self._map_roles(off_list, funcs)
                 with con:
                     con.executemany(
-                        "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         zip(
                             pc["sm_id"].tolist(), pc["slot"].tolist(), pc["die"].tolist(), pc["unit"].tolist(),
                             pc["gpc"].tolist(), pc["tpc"].tolist(), pc["seq"].tolist(), pc["pkt_idx"].tolist(),
                             pc["pc"].tolist(), off_list, pc["warp"].tolist(), pc["smsp"].tolist(),
-                            sk_list, stalls, pc["not_issued"].tolist(), funcs,
+                            sk_list, stalls, pc["not_issued"].tolist(), funcs, roles,
                         ),
                     )
             con.execute("CREATE INDEX idx_pc_func_off ON pc(func, pc_offset)")
@@ -325,7 +496,7 @@ class Run:
             off_to_fn, def_fn = self._pc_off_to_fn()
             con.execute(
                 "CREATE TABLE pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, "
-                "pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT)"
+                "pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT, role TEXT)"
             )
             if len(pc):
                 sm_a = pc["sm_id"]
@@ -365,13 +536,14 @@ class Run:
                     u_funcs: Any = itertools.repeat(next(iter(uniq_fns), def_fn))
                 else:
                     u_funcs = [off_to_fn.get(o, def_fn) for o in u_off]
+                u_roles = self._map_roles(u_off, u_funcs)
                 with con:
                     con.executemany(
-                        "INSERT INTO pc_agg VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO pc_agg VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         zip(
                             u_pc["sm_id"].tolist(), u_pc["slot"].tolist(), u_pc["die"].tolist(),
                             u_pc["warp"].tolist(), u_funcs, u_off, u_sk, u_stalls,
-                            u_pc["not_issued"].tolist(), counts.tolist(),
+                            u_pc["not_issued"].tolist(), counts.tolist(), u_roles,
                         ),
                     )
             con.execute("CREATE INDEX idx_pc_agg_func_off ON pc_agg(func, pc_offset)")
@@ -380,7 +552,7 @@ class Run:
             if s:
                 cols = list(s.keys())
                 safe = [re.sub(r"[^A-Za-z0-9_]", "_", c) for c in cols]
-                col_ddl = ", ".join(f'"{sc}" {"INT" if c in ("idx","t_start_ns","t_end_ns") else "REAL"}' for c, sc in zip(cols, safe))
+                col_ddl = ", ".join(f'"{sc}" {"INT" if c in ("idx","range","t_start_ns","t_end_ns") else "REAL"}' for c, sc in zip(cols, safe))
                 con.execute(f"CREATE TABLE samples({col_ddl})")
                 ph = ",".join("?" * len(cols))
                 col_lists = [s[c].tolist() for c in cols]
@@ -388,17 +560,22 @@ class Run:
         elif name == "units_meta":
             u = self.units()
             dies = 2 if self._is_dual_die(u) else 1
-            con.execute("CREATE TABLE units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, scale REAL, exact INT, dies INT)")
+            con.execute(
+                "CREATE TABLE units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, "
+                "scale REAL, exact INT, dies INT, unit_domain TEXT, per_sm_divisor REAL)"
+            )
             if u:
                 con.executemany(
-                    "INSERT INTO units_meta VALUES (?,?,?,?,?,?,?)",
-                    [(ci, c.metric, c.num_units, c.max_recs, c.scale, int(c.exact), dies) for ci, c in enumerate(u.counters)],
+                    "INSERT INTO units_meta VALUES (?,?,?,?,?,?,?,?,?)",
+                    [(ci, c.metric, c.num_units, c.max_recs, c.scale, int(c.exact), dies, c.unit_domain, c.per_sm_divisor)
+                     for ci, c in enumerate(u.counters)],
                 )
         elif name == "units":
             u = self.units()
             dual_die = self._is_dual_die(u)
-            con.execute("CREATE TABLE units(seg INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)")
+            con.execute("CREATE TABLE units(seg INT, range_idx INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)")
             if u:
+                r_arr = u.range_idx if u.range_idx is not None else np.zeros(len(u.t_start_ns), dtype=np.int64)
                 for ci, c in enumerate(u.counters):
                     T, U = c.raw_values.shape
                     if T == 0 or U == 0:
@@ -410,6 +587,7 @@ class Run:
                         si, ui = np.nonzero(c.raw_values)
                     if len(si) == 0:
                         continue
+                    ri = r_arr[si].tolist()
                     ts = u.t_start_ns[si].tolist()
                     te = u.t_end_ns[si].tolist()
                     slots = c.valid_slots[ui]
@@ -418,9 +596,9 @@ class Run:
                     s_fac = c.scale if np.isfinite(c.scale) else 1.0
                     val = (rv.astype(np.float64) * s_fac).tolist()
                     con.executemany(
-                        "INSERT INTO units VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO units VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         zip(
-                            si.tolist(), ts, te, itertools.repeat(ci), itertools.repeat(c.metric),
+                            si.tolist(), ri, ts, te, itertools.repeat(ci), itertools.repeat(c.metric),
                             ui.tolist(), slots.tolist(), dies.tolist(), rv.tolist(), val,
                         ),
                     )
@@ -461,6 +639,14 @@ class Run:
                 raw_f = man["floors"]
                 f_rows = [raw_f] if isinstance(raw_f, dict) else (list(raw_f) if isinstance(raw_f, list) else [])
                 self._create_dynamic_table(con, "floors", f_rows, base_cols=[])
+        elif name == "roles":
+            man = self.manifest()
+            if "roles" in man and isinstance(man["roles"], list):
+                self._create_dynamic_table(
+                    con, "roles", man["roles"],
+                    base_cols=[("name", "TEXT"), ("pc_start", "INT"), ("pc_end", "INT"), ("func", "TEXT")],
+                    hex_int_cols={"pc_start", "pc_end"},
+                )
 
     @staticmethod
     def _create_dynamic_table(con: sqlite3.Connection, table: str, rows: list[dict[str, Any]],
@@ -521,7 +707,7 @@ class Run:
         if out_rows:
             con.executemany(f"INSERT INTO {table} VALUES ({ph})", out_rows)
 
-    _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors")
+    _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors", "roles")
 
     def _build_db(self, tables: set[str] | None = None) -> sqlite3.Connection:
         if self._db is None:

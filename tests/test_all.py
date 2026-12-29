@@ -497,6 +497,103 @@ def test_issue19_preceding_helper_kernel_pc_base() -> None:
         assert rows == [{"pc_offset": 2784, "op": "SYNCS.PHASECHK.TRANS64.TRYWAIT", "n": 2}]
 
 
+def test_issues_20_21_22_multilaunch_domains_and_roles() -> None:
+    def _write_u1(path: Path, t0: int, t1: int, metrics: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00")
+        buf += struct.pack("<II", 1, len(metrics))
+        for ci, (mname, nu, mr, sc, slots, _vals) in enumerate(metrics):
+            mb = mname.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in metrics:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        # Issue #20: 11 launches (r0..r10, testing numeric sorting so r10 comes AFTER r9, not after r1!)
+        # Issue #21: include 74-TPC elapsed, 148-SM active, 592-SMSP tensor, 64-DRAM read to test unit_domain & per_sm_divisor
+        sm_slots = list(range(148))
+        tpc_slots = list(range(74))
+        smsp_slots = list(range(592))
+        dram_slots = list(range(64))
+        launches = []
+        for i in range(11):
+            (p / f"cap_range_r{i}.csv").write_text(
+                "idx,t_start_ns,t_end_ns,sm__cycles_elapsed.sum,sm__pipe_tensor_cycles_active.sum\n"
+                f"0,{1000 + i*100},{1050 + i*100},{14800 * (i+1)},{59200 * (i+1)}\n"
+            )
+            _write_u1(p / f"cap_units_r{i}.bin", 1000 + i * 100, 1050 + i * 100, [
+                ("sm__cycles_elapsed.sum", 74, 80, 2.0, tpc_slots, [100 * (i + 1)] * 74),
+                ("sm__cycles_active.sum", 148, 160, 1.0, sm_slots, [100 * (i + 1)] * 148),
+                ("sm__pipe_tensor_cycles_active.sum", 592, 640, 1.0, smsp_slots, [100 * (i + 1)] * 592),
+                ("dram__bytes_read.sum", 64, 64, 32.0, dram_slots, [i + 1] * 64),
+            ])
+            launches.append({"kind": "range", "range": i, "kernel": f"k{i}", "samples": 1, "wall_us": 50.0, "num_sms_present": 148})
+        (p / "cap_launches.jsonl").write_text("\n".join(json.dumps(x) for x in launches) + "\n")
+
+        r = argus.open(p, tag="cap")
+        s = r.samples()
+        assert isinstance(s, dict) and len(s["idx"]) == 11
+        assert list(s["range"]) == list(range(11))  # exact numeric order 0..10!
+        assert r.info()["sample_rows"] == 11
+        # Stacked units across all 11 launches
+        el_all = r.units("sm__cycles_elapsed.sum")
+        assert el_all.values.shape == (11, 74)
+        assert el_all.unit_domain == "tpc" and el_all.per_sm_divisor == 1.0
+        tc_all = r.units("sm__pipe_tensor_cycles_active.sum")
+        assert tc_all.values.shape == (11, 592)
+        assert tc_all.unit_domain == "smsp" and tc_all.per_sm_divisor == 4.0
+        # Single-launch indexing via launch=10
+        el_10 = r.units("sm__cycles_elapsed.sum", launch=10)
+        assert el_10.values.shape == (1, 74) and float(el_10.values.sum()) == 14800 * 11
+        # 3-floor MFU formula using per_sm_divisor == 1.000
+        mfu_0 = (float(tc_all.values[0].sum()) / tc_all.per_sm_divisor) / float(el_all.values[0].sum())
+        assert abs(mfu_0 - 1.0) < 1e-6
+        # SQL units_meta exposes unit_domain & per_sm_divisor; samples.range & units.range_idx work
+        um = {row["metric"]: row for row in r.sql("SELECT metric, unit_domain, per_sm_divisor FROM units_meta")}
+        assert um["sm__pipe_tensor_cycles_active.sum"] == {"metric": "sm__pipe_tensor_cycles_active.sum", "unit_domain": "smsp", "per_sm_divisor": 4.0}
+        assert um["sm__cycles_elapsed.sum"]["unit_domain"] == "tpc"
+        assert um["sm__cycles_active.sum"]["unit_domain"] == "sm"
+        assert um["dram__bytes_read.sum"]["unit_domain"] == "dram"
+        assert r.sql("SELECT COUNT(DISTINCT range) n FROM samples")[0]["n"] == 11
+        assert r.sql("SELECT COUNT(DISTINCT range_idx) n FROM units")[0]["n"] == 11
+
+        # Issue #22: physical vs active sms_per_gpc (stranding) + manifest roles -> pc.role / pc_agg.role / roles table
+        p2 = Path(td) / "pc_roles"
+        p2.mkdir()
+        base = 0x7F0000100000
+        # 2 active SMs (GPC 0 slot 0, GPC 1 slot 20) on a 148-SM chip with manifest floorsweep
+        pkts = (
+            _make_pma_pkt(1064, _enc_sm100(base + 0x0AE0, 6, 4, 1) + _enc_sm100(base + 0x4890, 8, 8, 1))
+            + _make_pma_pkt(1110, _enc_sm100(base + 0x5000, 17, 9, 0))
+        )
+        (p2 / "cap_pma.bin").write_bytes(pkts)
+        (p2 / "cap_pc_r0.csv").write_text("pc_offset,reason,samples,crc,func\n2784,wait,1,1,kmin\n18576,long_scoreboard,1,1,kmin\n20480,selected,1,1,kmin\n")
+        (p2 / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin", "samples": 3, "num_sms_present": 148}) + "\n")
+        (p2 / "manifest.json").write_text(json.dumps({
+            "floorsweep": {"sms_per_gpc_present": [18, 20, 12, 20, 18, 20, 20, 20]},
+            "roles": [
+                {"name": "Role D", "pc_start": "0x0800", "pc_end": "0x1200"},
+                {"name": "Role M", "pc_start": 0x4890, "pc_end": 0x6060},
+            ],
+        }))
+        r2 = argus.open(p2, tag="cap")
+        topo = r2.topology()
+        assert topo["num_sms_active"] == 2 and topo["num_sms_present"] == 148 and topo["stranded_sms"] == 146
+        assert topo["sms_per_gpc_active"] == [1, 1, 0, 0, 0, 0, 0, 0]
+        assert topo["sms_per_gpc_present"] == [18, 20, 12, 20, 18, 20, 20, 20]
+        assert topo["stranded_per_gpc"] == [17, 19, 12, 20, 18, 20, 20, 20]
+        role_rows = r2.sql("SELECT role, SUM(samples) n FROM pc_agg GROUP BY role ORDER BY role")
+        assert role_rows == [{"role": "Role D", "n": 1}, {"role": "Role M", "n": 2}]
+        raw_role_rows = r2.sql("SELECT role, COUNT(*) n FROM pc GROUP BY role ORDER BY role")
+        assert raw_role_rows == role_rows
+        assert len(r2.sql("SELECT name, pc_start, pc_end FROM roles")) == 2
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -512,4 +609,5 @@ if __name__ == "__main__":
     test_dynamic_manifest_floors_op_marks_and_strict_json()
     test_issue18_info_units_metric_and_pc_agg()
     test_issue19_preceding_helper_kernel_pc_base()
+    test_issues_20_21_22_multilaunch_domains_and_roles()
     print("ALL argus-core unit tests PASSED!")

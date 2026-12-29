@@ -11,6 +11,32 @@ import struct
 import numpy as np
 
 
+def infer_unit_domain(metric: str, num_units: int, max_recs: int, scale: float,
+                      sm_count: int = 0) -> tuple[str, float]:
+    """Infer physical hardware unit domain and per-SM cycle divisor for a LOPDATA counter.
+
+    Returns `(unit_domain, per_sm_divisor)`:
+    - `"smsp"` (`per_sm_divisor=4.0`): e.g. `sm__pipe_tensor_cycles_active.sum` (592 SMSPs on 148-SM B200; divide by 4 for SM-cycles)
+    - `"tpc"`  (`per_sm_divisor=1.0`): e.g. `sm__cycles_elapsed.sum` (74 TPCs with scale=2.0 -> total is already SM-cycles; per-SM max = max(val)/2)
+    - `"sm"`   (`per_sm_divisor=1.0`): e.g. `sm__cycles_active.sum`, `sm__pipe_tensor_cycles_active_realtime.sum` (148 SMs)
+    - `"l1tex"` / `"lts"` / `"dram"` (`per_sm_divisor=1.0`): memory hierarchy units
+    """
+    m = metric.lower()
+    if "dram__" in m or "fbpa__" in m:
+        return "dram", 1.0
+    if "lts__" in m:
+        return "lts", 1.0
+    if "l1tex__" in m:
+        return "l1tex", 1.0
+    if "smsp__" in m or (sm_count > 0 and num_units == 4 * sm_count) or (max_recs in (512, 576, 640, 768) and num_units > 256):
+        return "smsp", 4.0
+    if (sm_count > 0 and num_units * 2 == sm_count) or (abs(scale - 2.0) < 1e-6 and "sm__cycles_elapsed" in m) or (max_recs in (72, 80, 96) and "sm__" in m):
+        return "tpc", 1.0
+    if "sm__" in m or (sm_count > 0 and num_units == sm_count):
+        return "sm", 1.0
+    return "other", 1.0
+
+
 @dataclass
 class UnitCounter:
     hash: int
@@ -22,6 +48,8 @@ class UnitCounter:
     block_count: np.ndarray   # (T,) uint64
     block_sum: np.ndarray     # (T,) uint64
     raw_values: np.ndarray    # (T, U) uint64 exact raw per-unit hardware counts (sum(axis=1) == block_sum)
+    unit_domain: str = "other"
+    per_sm_divisor: float = 1.0
 
     @property
     def values(self) -> np.ndarray:
@@ -74,6 +102,24 @@ class UnitSeries:
     t_end_ns: np.ndarray      # (T,) int64
     counters: list[UnitCounter]
     raw_counters: list[UnitCounter] | None = None
+    range_idx: np.ndarray | None = None  # (T,) int64 launch/range index per segment
+
+    def __post_init__(self) -> None:
+        if self.range_idx is None:
+            self.range_idx = np.zeros(len(self.t_start_ns), dtype=np.int64)
+        sm_count = 0
+        for c in self.counters:
+            m = c.metric.lower()
+            if ("l1tex__" in m or "sm__cycles_active" in m or "realtime" in m) and c.num_units > 0:
+                sm_count = c.num_units
+                break
+        if sm_count == 0:
+            for c in self.counters:
+                if "sm__" in c.metric.lower() and c.max_recs in (128, 144, 160, 192):
+                    sm_count = c.num_units
+                    break
+        for c in self.counters:
+            c.unit_domain, c.per_sm_divisor = infer_unit_domain(c.metric, c.num_units, c.max_recs, c.scale, sm_count)
 
     def __len__(self) -> int:
         return len(self.counters)
@@ -118,8 +164,54 @@ class UnitSeries:
                 block_count=m0.block_count,
                 block_sum=sum(c.block_sum for c in matches),
                 raw_values=sum(c.raw_values for c in matches),
+                unit_domain=m0.unit_domain, per_sm_divisor=m0.per_sm_divisor,
             )
         return matches[0]
+
+
+def stack_unit_series(series_list: list[UnitSeries], range_ids: list[int]) -> UnitSeries:
+    """Stack multiple per-launch UnitSeries along axis 0 (for multi-launch range/pm captures)."""
+    if len(series_list) == 1:
+        s0 = series_list[0]
+        r0 = np.full(len(s0.t_start_ns), range_ids[0], dtype=np.int64)
+        return UnitSeries(t_start_ns=s0.t_start_ns, t_end_ns=s0.t_end_ns,
+                          counters=s0.counters, raw_counters=s0.raw_counters, range_idx=r0)
+    t_start = np.concatenate([s.t_start_ns for s in series_list])
+    t_end = np.concatenate([s.t_end_ns for s in series_list])
+    r_idx = np.concatenate([np.full(len(s.t_start_ns), rid, dtype=np.int64) for s, rid in zip(series_list, range_ids)])
+    seg_lens = [len(s.t_start_ns) for s in series_list]
+
+    order: list[str] = []
+    rep: dict[str, UnitCounter] = {}
+    for s in series_list:
+        for c in s.counters:
+            if c.metric not in rep:
+                order.append(c.metric)
+                rep[c.metric] = c
+
+    stacked: list[UnitCounter] = []
+    for m in order:
+        r0 = rep[m]
+        U = len(r0.valid_slots)
+        bc_parts, bs_parts, rv_parts = [], [], []
+        for s, nseg in zip(series_list, seg_lens):
+            match = next((c for c in s.counters if c.metric == m and len(c.valid_slots) == U), None)
+            if match is not None:
+                bc_parts.append(match.block_count)
+                bs_parts.append(match.block_sum)
+                rv_parts.append(match.raw_values)
+            else:
+                bc_parts.append(np.zeros(nseg, dtype=np.uint64))
+                bs_parts.append(np.zeros(nseg, dtype=np.uint64))
+                rv_parts.append(np.zeros((nseg, U), dtype=np.uint64))
+        stacked.append(UnitCounter(
+            hash=r0.hash, metric=m, scale=r0.scale, num_units=r0.num_units,
+            max_recs=r0.max_recs, valid_slots=r0.valid_slots,
+            block_count=np.concatenate(bc_parts),
+            block_sum=np.concatenate(bs_parts),
+            raw_values=np.concatenate(rv_parts, axis=0),
+        ))
+    return UnitSeries(t_start_ns=t_start, t_end_ns=t_end, counters=stacked, range_idx=r_idx)
 
 
 def decode_units_bin(path: str | Path) -> UnitSeries:

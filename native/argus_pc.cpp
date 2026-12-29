@@ -15,7 +15,10 @@
 #include <cupti.h>
 #include <cupti_pcsampling.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -25,9 +28,26 @@
 #include <vector>
 
 static std::string env(const char* k, const char* d) { const char* v = getenv(k); return v ? v : d; }
+static int alloc_global_range_idx(const std::string& dir, const std::string& tag, int fallback) {
+    mkdir(dir.c_str(), 0755);
+    char sp[512];
+    snprintf(sp, sizeof sp, "%s/.%s_seq", dir.c_str(), tag.c_str());
+    int fd = open(sp, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) return fallback;
+    flock(fd, LOCK_EX);
+    char buf[32] = {};
+    ssize_t nr = pread(fd, buf, sizeof(buf) - 1, 0);
+    int val = (nr > 0) ? atoi(buf) : 0;
+    char out[32];
+    int nw = snprintf(out, sizeof out, "%d\n", val + 1);
+    if (ftruncate(fd, 0) == 0 && pwrite(fd, out, (size_t)nw, 0) < 0) {}
+    flock(fd, LOCK_UN);
+    close(fd);
+    return val;
+}
 
 static std::string g_dir, g_tag, g_kernel, g_cur_kname;
-static int g_period = 8, g_skip = 0, g_max = 64, g_seen = 0, g_cap = 0, g_cur_idx = -1;
+static int g_period = 8, g_skip = 0, g_max = 64, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
 static bool g_ok = false, g_gated = false, g_active = true, g_in_range = false;
 static CUcontext g_ctx = nullptr;
 static std::vector<std::string> g_reason;
@@ -45,6 +65,9 @@ static void tap_mark(const char* fmt, int idx, int period, unsigned long long to
 static bool pc_setup(CUcontext ctx) {
     g_ctx = ctx;
     mkdir(g_dir.c_str(), 0755);
+    CUdevice cur_dev = 0;
+    if (cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS)
+        cuDeviceGetAttribute(&g_sm_present, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cur_dev);
     CUpti_PCSamplingEnableParams e = {CUpti_PCSamplingEnableParamsSize}; e.ctx = ctx;
     CUptiResult er = cuptiPCSamplingEnable(&e);
     if (er != CUPTI_SUCCESS) {
@@ -150,8 +173,8 @@ static void pc_stop_and_write(int idx, const std::string& kn, double wall_us) {
 
     tap_mark("stop range=%d period=%d total=%llu", idx, g_period, tot);
     if (g_launchf) {
-        fprintf(g_launchf, "{\"kind\":\"pc\",\"range\":%d,\"kernel\":\"%s\",\"period\":%d,\"cycles\":%llu,\"samples\":%llu,\"dropped\":%llu,\"hwfull\":%d,\"wall_us\":%.1f,\"csv\":\"%s\"}\n",
-                idx, kn.c_str(), g_period, 1ull << g_period, tot, drop, full, wall_us, path);
+        fprintf(g_launchf, "{\"kind\":\"pc\",\"range\":%d,\"kernel\":\"%s\",\"period\":%d,\"cycles\":%llu,\"samples\":%llu,\"dropped\":%llu,\"hwfull\":%d,\"wall_us\":%.1f,\"num_sms_present\":%d,\"csv\":\"%s\"}\n",
+                idx, kn.c_str(), g_period, 1ull << g_period, tot, drop, full, wall_us, g_sm_present, path);
         fflush(g_launchf);
     }
     fprintf(stderr, "[argus-pc] range=%d kernel=%s period=%d samples=%llu dropped=%llu wall_us=%.1f\n",
@@ -219,13 +242,14 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
         g_in_range = false;
         if (!g_ok || idx < g_skip || g_cap >= g_max) return;
         cuCtxSynchronize();
-        tap_mark("start range=%d period=%d total=%llu", idx, g_period, 0);
+        int fidx = alloc_global_range_idx(g_dir, g_tag, idx);
+        tap_mark("start range=%d period=%d total=%llu", fidx, g_period, 0);
         CUpti_PCSamplingStartParams p = {CUpti_PCSamplingStartParamsSize}; p.ctx = g_ctx;
         if (cuptiPCSamplingStart(&p) == CUPTI_SUCCESS) {
-            g_in_range = true; g_cur_idx = idx; g_cur_kname = kn; g_cap++;
+            g_in_range = true; g_cur_idx = fidx; g_cur_kname = kn; g_cap++;
             g_t0 = std::chrono::steady_clock::now();
         } else {
-            tap_mark("stop range=%d period=%d total=%llu", idx, g_period, 0);
+            tap_mark("stop range=%d period=%d total=%llu", fidx, g_period, 0);
         }
     } else if (g_in_range) {
         cuCtxSynchronize();

@@ -252,10 +252,16 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
     lock_file = os.environ.get("ARGUS_LOCK", lock_path or "")
 
     def _run_once() -> int:
-        # Clear stale launches file before each attempt
-        lf = out_dir / f"{tag}_launches.jsonl"
-        if lf.exists():
-            lf.unlink()
+        # Clear stale capture outputs & multi-process sequence counter before each attempt
+        for pat in (
+            f"{tag}_launches.jsonl", f".{tag}_seq", f"{tag}_pma.bin", f"{tag}_ioctl.log",
+            f"{tag}_range_r*.csv", f"{tag}_pm_r*.csv", f"{tag}_units_r*.bin", f"{tag}_pc_r*.csv",
+        ):
+            for fp in out_dir.glob(pat):
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
         return subprocess.run(cmd, env=env).returncode
 
     last_rc = 0

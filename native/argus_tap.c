@@ -70,9 +70,9 @@ static void init_once(void) {
     mkdir(dir, 0755);
     char p[512];
     snprintf(p, sizeof p, "%s/%s_ioctl.log", dir, tag);
-    logf_ = fopen(p, "w");
+    logf_ = fopen(p, "a");
     snprintf(p, sizeof p, "%s/%s_pma.bin", dir, tag);
-    dumpfd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dumpfd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (logf_) { fprintf(logf_, "TAP start pid=%d\n", getpid()); fflush(logf_); }
 }
 
