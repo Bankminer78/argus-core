@@ -255,22 +255,23 @@ class Run:
             con.execute("CREATE TABLE units(seg INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)")
             if u:
                 for ci, c in enumerate(u.counters):
-                    T, U = c.values.shape
+                    T, U = c.raw_values.shape
                     if T == 0 or U == 0:
                         continue
                     if T <= 8:
                         si, ui = np.meshgrid(np.arange(T, dtype=np.int64), np.arange(U, dtype=np.int64), indexing="ij")
                         si, ui = si.ravel(), ui.ravel()
                     else:
-                        si, ui = np.nonzero(c.values)
+                        si, ui = np.nonzero(c.raw_values)
                     if len(si) == 0:
                         continue
                     ts = u.t_start_ns[si].tolist()
                     te = u.t_end_ns[si].tolist()
                     slots = c.valid_slots[ui]
                     dies = self._unit_dies(c, ui, slots, dual_die)
-                    rv = c.values[si, ui]
-                    val = (rv.astype(np.float64) * c.scale).tolist()
+                    rv = c.raw_values[si, ui]
+                    s_fac = c.scale if np.isfinite(c.scale) else 1.0
+                    val = (rv.astype(np.float64) * s_fac).tolist()
                     con.executemany(
                         "INSERT INTO units VALUES (?,?,?,?,?,?,?,?,?,?)",
                         zip(

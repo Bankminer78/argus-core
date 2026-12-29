@@ -264,6 +264,62 @@ def test_lazy_sql_and_vectorized_units() -> None:
         assert urows == [{"die": 0, "tot": float(sum(range(T)))}, {"die": 1, "tot": float(sum(2 * i for i in range(T)))}]
 
 
+def test_compound_unit_coalesce_scaled_values_and_dict_protocol() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        # Build ARGUS_U1 with 3 raw sub-counters all named l1tex__m_xbar2l1tex_read_bytes.sum (scale=32.0)
+        # plus 1 dram__bytes_read.sum (scale=32.0)
+        T, U = 1, 4
+        slots = np.array([0, 2, 4, 6], dtype=np.uint16)
+        buf = bytearray(b"ARGUSU1\x00")
+        buf += struct.pack("<II", T, 4)
+        l1 = b"l1tex__m_xbar2l1tex_read_bytes.sum"
+        dr = b"dram__bytes_read.sum"
+        for h, m in [(1, l1), (2, l1), (3, l1), (4, dr)]:
+            buf += struct.pack("<QHHHHd", h, U, 160, U, len(m), 32.0) + m + slots.tobytes()
+        buf += np.array([0], dtype=np.uint64).tobytes()
+        buf += np.array([100], dtype=np.uint64).tobytes()
+        # Sub-terms: [0,0,0,0], [10,20,30,40], [1,2,3,4] -> coalesced raw [11,22,33,44] -> scaled *32
+        for vals in ([0, 0, 0, 0], [10, 20, 30, 40], [1, 2, 3, 4], [5, 5, 5, 5]):
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", U, int(arr.sum())) + arr.tobytes()
+        (p / "cap_units_r0.bin").write_bytes(bytes(buf))
+
+        r = argus.open(p, tag="cap")
+        u = r.units(0)
+        # Dict-like protocol: __iter__ yields unique string keys so [u[k] for k in u] works!
+        assert list(u) == ["l1tex__m_xbar2l1tex_read_bytes.sum", "dram__bytes_read.sum"]
+        assert len(u) == 2 and "dram__bytes_read.sum" in u
+        got = [u[k] for k in u]
+        assert len(got) == 2 and got[0].exact and got[1].exact
+        # Coalesced raw_values vs scaled values (bytes)
+        assert list(got[0].raw_values[0]) == [11, 22, 33, 44]
+        assert float(got[0].values.sum()) == (11 + 22 + 33 + 44) * 32.0
+        assert float(got[1].values.sum()) == 20 * 32.0
+        # SQLite units table has 4 rows for l1tex (NOT 3*4=12!) and SUM(val) == values.sum()
+        cnt = r.sql("SELECT COUNT(*) c, SUM(val) s FROM units WHERE metric = 'l1tex__m_xbar2l1tex_read_bytes.sum'")[0]
+        assert cnt["c"] == 4 and cnt["s"] == float(got[0].values.sum())
+
+
+def test_filter_sass_by_kernel() -> None:
+    from argus.capture import _filter_sass_by_kernel
+    raw = (
+        "code for sm_100a\n"
+        "Function : torch_gemm_noise\n"
+        "/*0000*/ NOP ;\n"
+        "/*0010*/ EXIT ;\n"
+        "Function : kmin_universal\n"
+        "/*0000*/ S2R R0, SR_CTAID.X ;\n"
+        "/*0010*/ EXIT ;\n"
+        "Function : another_libtorch_kernel\n"
+        "/*0000*/ NOP ;\n"
+    )
+    filtered = _filter_sass_by_kernel(raw, "kmin")
+    assert "kmin_universal" in filtered
+    assert "torch_gemm_noise" not in filtered
+    assert "another_libtorch_kernel" not in filtered
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -273,4 +329,6 @@ if __name__ == "__main__":
     test_cli_sigpipe_handling()
     test_stripped_cubin_pc_base_and_arch_slot_topology()
     test_lazy_sql_and_vectorized_units()
+    test_compound_unit_coalesce_scaled_values_and_dict_protocol()
+    test_filter_sass_by_kernel()
     print("ALL argus-core unit tests PASSED!")

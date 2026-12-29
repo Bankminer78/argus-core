@@ -24,8 +24,10 @@
 #include <cupti_range_profiler.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -160,10 +162,13 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
                 double v = vals[m];
                 if (v == v) {
                     double dv = v - b;
-                    if (dv > 1e-9 || dv < -1e-9) {
+                    if (std::isfinite(dv) && (dv > 1e-9 || dv < -1e-9)) {
                         if (!c.metric.empty()) c.metric += "|";
                         c.metric += mptrs[m];
                         if (c.scale == 1.0) c.scale = dv / (double)IMP;
+                    } else if (!std::isfinite(v) && std::isfinite(b)) {
+                        if (!c.metric.empty()) c.metric += "|";
+                        c.metric += mptrs[m];
                     }
                 }
             }
@@ -567,11 +572,18 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
             auto* rd = (const CUpti_ResourceData*)data;
             auto* md = rd->resourceDescriptor ? (const CUpti_ModuleResourceData*)rd->resourceDescriptor : nullptr;
             if (md && md->pCubin && md->cubinSize > 0) {
-                mkdir(g_dir.c_str(), 0755);
-                char cp[512];
-                snprintf(cp, sizeof cp, "%s/%s_mod%u.cubin", g_dir.c_str(), g_tag.c_str(), md->moduleId);
-                FILE* cf = fopen(cp, "wb");
-                if (cf) { fwrite(md->pCubin, 1, md->cubinSize, cf); fclose(cf); }
+                bool keep = true;
+                if (!g_kernel.empty() && md->cubinSize >= 4 && memcmp(md->pCubin, "\x7f""ELF", 4) == 0) {
+                    const char* cb = (const char*)md->pCubin;
+                    keep = (std::search(cb, cb + md->cubinSize, g_kernel.begin(), g_kernel.end()) != cb + md->cubinSize);
+                }
+                if (keep) {
+                    mkdir(g_dir.c_str(), 0755);
+                    char cp[512];
+                    snprintf(cp, sizeof cp, "%s/%s_mod%u.cubin", g_dir.c_str(), g_tag.c_str(), md->moduleId);
+                    FILE* cf = fopen(cp, "wb");
+                    if (cf) { fwrite(md->pCubin, 1, md->cubinSize, cf); fclose(cf); }
+                }
             }
         }
         return;

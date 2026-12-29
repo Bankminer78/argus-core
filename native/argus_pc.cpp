@@ -16,6 +16,7 @@
 #include <cupti_pcsampling.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -171,11 +172,18 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
         } else if (id == CUPTI_CBID_RESOURCE_MODULE_LOADED && rd && rd->resourceDescriptor) {
             auto* md = (const CUpti_ModuleResourceData*)rd->resourceDescriptor;
             if (md->pCubin && md->cubinSize > 0) {
-                mkdir(g_dir.c_str(), 0755);
-                char cp[512];
-                snprintf(cp, sizeof cp, "%s/%s_mod%u.cubin", g_dir.c_str(), g_tag.c_str(), md->moduleId);
-                FILE* cf = fopen(cp, "wb");
-                if (cf) { fwrite(md->pCubin, 1, md->cubinSize, cf); fclose(cf); }
+                bool keep = true;
+                if (!g_kernel.empty() && md->cubinSize >= 4 && memcmp(md->pCubin, "\x7f""ELF", 4) == 0) {
+                    const char* cb = (const char*)md->pCubin;
+                    keep = (std::search(cb, cb + md->cubinSize, g_kernel.begin(), g_kernel.end()) != cb + md->cubinSize);
+                }
+                if (keep) {
+                    mkdir(g_dir.c_str(), 0755);
+                    char cp[512];
+                    snprintf(cp, sizeof cp, "%s/%s_mod%u.cubin", g_dir.c_str(), g_tag.c_str(), md->moduleId);
+                    FILE* cf = fopen(cp, "wb");
+                    if (cf) { fwrite(md->pCubin, 1, md->cubinSize, cf); fclose(cf); }
+                }
             }
         }
         return;

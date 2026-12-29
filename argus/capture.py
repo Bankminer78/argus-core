@@ -92,15 +92,63 @@ def build_env(mode: str, out: str | Path, *, tag: str = "cap",
     return env
 
 
+def _filter_sass_by_kernel(sass_text: str, kernel: str, captured_kernels: set[str] | None = None) -> str:
+    """Keep only `Function : <name>` blocks matching `--kernel` (or recorded launch names)."""
+    if not kernel:
+        return sass_text
+    kept: list[str] = []
+    header_lines: list[str] = []
+    cur_fn: str | None = None
+    cur_block: list[str] = []
+    cap = captured_kernels or set()
+
+    def _flush() -> None:
+        if cur_fn is not None and (kernel in cur_fn or cur_fn in cap):
+            if not kept and header_lines:
+                kept.extend(header_lines)
+            kept.extend(cur_block)
+
+    for line in sass_text.splitlines():
+        s = line.strip()
+        if s.startswith("Function :"):
+            _flush()
+            cur_fn = s.split(":", 1)[1].strip()
+            cur_block = [line]
+        elif cur_fn is None:
+            if s.startswith("code for sm_") or s.startswith("Fatbin"):
+                header_lines.append(line)
+        else:
+            cur_block.append(line)
+    _flush()
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
 def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
-                       cubins: list[str | Path] | None = None) -> None:
-    """Disassemble all runtime-loaded cubins, explicit --cubin files, and executable/.cubin/.fatbin/.so cmd tokens."""
+                       cubins: list[str | Path] | None = None,
+                       kernel: str = "") -> None:
+    """Disassemble runtime-loaded cubins, explicit --cubin files, and executable/.cubin/.fatbin/.so cmd tokens.
+
+    When `kernel` (`--kernel`) is set, skips unrelated ELF cubins and filters `sass.txt` to matching functions
+    so PyTorch processes don't dump 300k+ unrelated library SASS rows.
+    """
     cuobj = shutil.which("cuobjdump")
     if not cuobj:
         for p in sorted(Path("/usr/local").glob("cuda*/bin/cuobjdump"), reverse=True):
             cuobj = str(p); break
     if not cuobj:
         return
+
+    captured_kernels: set[str] = set()
+    lf = out_dir / f"{tag}_launches.jsonl"
+    if lf.exists():
+        for line in lf.read_text().splitlines():
+            if line.strip():
+                try:
+                    kn = json.loads(line).get("kernel", "")
+                    if kn:
+                        captured_kernels.add(kn)
+                except json.JSONDecodeError:
+                    pass
 
     candidates: list[Path] = []
     # 1. Runtime-captured cubins from CUPTI MODULE_LOADED (covers cuModuleLoad, cuModuleLoadData, Triton, JIT)
@@ -117,6 +165,7 @@ def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
             candidates.append(p)
 
     import hashlib
+    needles = [kernel.encode()] + [k.encode() for k in captured_kernels] if kernel else []
     seen: set[Path] = set()
     seen_sha: set[str] = set()
     chunks: list[str] = []
@@ -126,15 +175,22 @@ def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
             continue
         seen.add(rp)
         try:
-            digest = hashlib.sha256(rp.read_bytes()).hexdigest()
+            data = rp.read_bytes()
         except OSError:
             continue
+        digest = hashlib.sha256(data).hexdigest()
         if digest in seen_sha:
             continue
         seen_sha.add(digest)
+        # Fast pre-filter for uncompressed ELF .cubin files when --kernel is active
+        if needles and rp.suffix == ".cubin" and data[:4] == b"\x7fELF":
+            if not any(n in data for n in needles):
+                continue
         r = subprocess.run([cuobj, "--dump-sass", str(rp)], capture_output=True, text=True)
         if r.returncode == 0 and "code for sm_" in r.stdout:
-            chunks.append(r.stdout)
+            out_txt = _filter_sass_by_kernel(r.stdout, kernel, captured_kernels) if kernel else r.stdout
+            if out_txt.strip():
+                chunks.append(out_txt)
     if chunks:
         (out_dir / "sass.txt").write_text("\n".join(chunks))
 
@@ -222,7 +278,7 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             print(f"[argus] warning: --manifest {manifest!r} not found after capture", file=sys.stderr)
 
     if dump_sass:
-        _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins)
+        _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=str(kwargs.get("kernel", "") or ""))
 
     meta = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
     (out_dir / "argus_meta.json").write_text(json.dumps(meta, indent=2) + "\n")

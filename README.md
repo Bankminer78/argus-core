@@ -57,7 +57,7 @@ run = argus.open("./cap_pm")
 run.meta()                      # chip, launches, floorsweep, streams
 pc = run.pc()                   # structured numpy array: sm_id, gpc, tpc, warp, seq, pc_offset, stall_key, not_issued
 s  = run.samples()              # exact int64 t_start_ns / t_end_ns + CUPTI metrics
-u  = run.units()                # UnitSeries: u["sm__cycles_active.sum"].values -> (T, 148) uint64 exact!
+u  = run.units()                # UnitSeries (dict-like): u["dram__bytes_read.sum"].values -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 hardware counts!
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
 # Arbitrary SQL over pc, samples, units, units_meta, sass, launches (+ ops, tensors if --manifest supplied)
