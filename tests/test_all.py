@@ -1015,6 +1015,112 @@ def test_issue31_dropped_metrics_surfacing_and_strict_mode():
             assert "passes=2>1" in str(exc) and "strict-metrics" in str(exc)
 
 
+def test_issue32_l2_presets_and_run_floors():
+    """Issue #32: @l2-miss / @l2-hit / @pm-l2 presets, resolve_metrics(), and Run.floors(range_idx=-1)."""
+    from argus.capture import METRIC_PRESETS, build_env, resolve_metrics
+
+    # 1. Preset expansion & composition & unknown preset error
+    exp = resolve_metrics("@l2-miss")
+    assert exp == ",".join(METRIC_PRESETS["l2-miss"])
+    assert resolve_metrics("l2-hit") == ",".join(METRIC_PRESETS["l2-hit"])
+    assert resolve_metrics("@pm-l2,dram__bytes_read.sum") == ",".join(METRIC_PRESETS["pm-l2"])  # deduplicates
+    e = build_env("range", "/tmp/out_i32", metrics="@l2-miss", base_env={})
+    assert "lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_miss.sum" in e["ARGUS_METRICS"]
+    e_env = build_env("range", "/tmp/out_i32", base_env={"ARGUS_METRICS": "l2-miss"})
+    assert e_env["ARGUS_METRICS"] == exp
+    try:
+        resolve_metrics("@does-not-exist")
+        assert False, "Expected ValueError"
+    except ValueError as exc:
+        assert "@l2-miss" in str(exc)
+
+    # 2. Run.floors() on 2-launch capture with units + manifest['floors'] + @l2-miss breakdown
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "floors_cap"
+        p.mkdir()
+        # 4 SMs (slots 0..3), 2 TPCs (slots 0..1, scale=2.0), 16 SMSPs (slots 0..15), 4 LTS slices, 2 DRAM channels
+        sm_slots = [0, 1, 2, 3]
+        tpc_slots = [0, 1]
+        smsp_slots = list(range(16))
+        lts_slots = [0, 1, 2, 3]
+        dram_slots = [0, 1]
+
+        # Launch 0 (warmup): active=[100,100,100,100]
+        _write_u1(p / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_elapsed.sum", 2, 2, 2.0, tpc_slots, [100, 100]),
+            ("sm__cycles_active.sum", 4, 4, 1.0, sm_slots, [100, 100, 100, 100]),
+            ("sm__pipe_tensor_cycles_active.sum", 16, 16, 1.0, smsp_slots, [50] * 16),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 4, 4, 32.0, sm_slots, [10, 10, 10, 10]),
+            ("dram__bytes_read.sum", 2, 2, 32.0, dram_slots, [50, 50]),
+            ("dram__bytes_write.sum", 2, 2, 32.0, dram_slots, [10, 10]),
+        ])
+        # Launch 1 (steady state, range_idx=-1):
+        # active_sm = [1000, 1000, 1000, 1200] -> sum=4200, max=1200, mean=1050, skew=1-1050/1200=0.125
+        # tc_sm = [990, 990, 990, 990] (via 16 SMSPs = 990*4/4 per SM) -> sum=3960
+        # cmfu_active = 3960 / 4200, cmfu_slowest_sm = 3960 / (4 * 1200) = 0.825
+        # xbar_read_bytes = (4 * 800) * 32 = 102400 -> xbar_bytes_per_clk_sm = 102400 / 4200
+        # dram_read_bytes = (1000 + 1000) * 32 = 64000 (d_star=50000 -> ratio=1.28)
+        # l2_star = 100000 -> l2_star_ratio = 102400 / 100000 = 1.024
+        _write_u1(p / "cap_units_r1.bin", 300, 450, [
+            ("sm__cycles_elapsed.sum", 2, 2, 2.0, tpc_slots, [1200, 1200]),
+            ("sm__cycles_active.sum", 4, 4, 1.0, sm_slots, [1000, 1000, 1000, 1200]),
+            ("sm__pipe_tensor_cycles_active.sum", 16, 16, 1.0, smsp_slots, [990] * 16),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 4, 4, 32.0, sm_slots, [800, 800, 800, 800]),
+            ("lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_miss.sum", 4, 4, 1.0, lts_slots, [10, 10, 10, 10]),
+            ("lts__t_sectors_srcunit_tex_op_read_evict_normal_lookup_miss.sum", 4, 4, 1.0, lts_slots, [200, 200, 200, 200]),
+            ("lts__t_sectors_srcunit_tex_op_read_evict_normal_demote_lookup_miss.sum", 4, 4, 1.0, lts_slots, [0, 0, 0, 0]),
+            ("lts__t_sectors_srcunit_tex_op_read_evict_first_lookup_miss.sum", 4, 4, 1.0, lts_slots, [40, 40, 40, 40]),
+            ("lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum", 4, 4, 1.0, lts_slots, [250, 250, 250, 250]),
+            ("lts__d_sectors_fill_device.sum", 4, 4, 1.0, lts_slots, [250, 250, 250, 250]),
+            ("dram__bytes_read.sum", 2, 2, 32.0, dram_slots, [1000, 1000]),
+            ("dram__bytes_write.sum", 2, 2, 32.0, dram_slots, [100, 100]),
+        ])
+        (p / "cap_launches.jsonl").write_text(
+            json.dumps({"kind": "range", "range": 0, "kernel": "gemm", "samples": 1, "wall_us": 10.0}) + "\n"
+            + json.dumps({"kind": "range", "range": 1, "kernel": "gemm", "samples": 1, "wall_us": 120.0}) + "\n"
+        )
+        # Works cleanly WITHOUT manifest.json
+        r = argus.open(p, tag="cap")
+        f_no_man = r.floors()
+        assert f_no_man["range_idx"] == 1 and f_no_man["kernel"] == "gemm"
+        assert abs(f_no_man["cmfu_active"] - (3960.0 / 4200.0)) < 1e-9
+        assert abs(f_no_man["cmfu_slowest_sm"] - (3960.0 / 4800.0)) < 1e-9
+        assert abs(f_no_man["cmfu_elapsed"] - (3960.0 / 4800.0)) < 1e-9
+        assert abs(f_no_man["skew"] - 0.125) < 1e-9
+        assert abs(f_no_man["xbar_bytes_per_clk_sm"] - (102400.0 / 4200.0)) < 1e-9
+        assert f_no_man["l2_miss_bytes"]["evict_last"] == 40 * 32.0
+        assert f_no_man["l2_miss_bytes"]["evict_normal"] == 800 * 32.0
+        assert f_no_man["l2_miss_bytes"]["evict_first"] == 160 * 32.0
+        assert f_no_man["l2_miss_bytes"]["tex_op_read_total"] == 1000 * 32.0
+        assert f_no_man["l2_miss_bytes"]["dram_fill_device"] == 1000 * 32.0
+        assert "d_star_ratio" not in f_no_man
+
+        # Now add manifest.json['floors'] and check ratio join + explicit range_idx=0
+        (p / "manifest.json").write_text(json.dumps({
+            "floors": {"d_star_dag_bytes": 50000, "l2_star_dag_bytes": 100000, "persist_arena_bytes": 67108864}
+        }))
+        f1 = r.floors()
+        assert abs(f1["d_star_ratio"] - (64000.0 / 50000.0)) < 1e-9
+        assert abs(f1["l2_star_ratio"] - (102400.0 / 100000.0)) < 1e-9
+        assert f1["l2_star_metric"] == "l1tex__m_xbar2l1tex_read_bytes.sum"
+        assert f1["manifest_floors"]["persist_arena_bytes"] == 67108864
+        f0 = r.floors(0)
+        assert f0["range_idx"] == 0 and abs(f0["cmfu_active"] - 0.5) < 1e-9
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1036,4 +1142,5 @@ if __name__ == "__main__":
     test_issue28_truncated_elf_st_size_cupti_prefix()
     test_issues_29_30_label_roles_and_per_sm()
     test_issue31_dropped_metrics_surfacing_and_strict_mode()
+    test_issue32_l2_presets_and_run_floors()
     print("ALL argus-core unit tests PASSED!")

@@ -8,6 +8,80 @@ import subprocess
 from pathlib import Path
 
 
+METRIC_PRESETS: dict[str, tuple[str, ...]] = {
+    # Verified strict P=1 on Blackwell B200 (GB100, 184 LTS slices): 3-floor base + full eviction-priority
+    # L2 read-miss attribution (PERSISTING=evict_last vs NORMAL vs NORMAL_DEMOTE vs EVICT_FIRST) + per-slice DRAM fills.
+    "l2-miss": (
+        "sm__cycles_elapsed.sum",
+        "sm__cycles_active.sum",
+        "sm__pipe_tensor_cycles_active.sum",
+        "l1tex__m_xbar2l1tex_read_bytes.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_miss.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_normal_lookup_miss.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_normal_demote_lookup_miss.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_first_lookup_miss.sum",
+        "lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum",
+        "lts__t_sectors_srcunit_tex_lookup_miss.sum",
+        "lts__t_sectors_lookup_miss.sum",
+        "lts__d_sectors_fill_device.sum",
+        "dram__bytes_read.sum",
+        "dram__bytes_write.sum",
+    ),
+    # Verified strict P=1 on Blackwell B200 (GB100): 3-floor base + full eviction-priority L2 read-hit attribution.
+    "l2-hit": (
+        "sm__cycles_elapsed.sum",
+        "sm__cycles_active.sum",
+        "sm__pipe_tensor_cycles_active.sum",
+        "l1tex__m_xbar2l1tex_read_bytes.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_hit.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_normal_lookup_hit.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_normal_demote_lookup_hit.sum",
+        "lts__t_sectors_srcunit_tex_op_read_evict_first_lookup_hit.sum",
+        "lts__t_sectors_srcunit_tex_op_read_lookup_hit.sum",
+        "lts__t_sectors_lookup_hit.sum",
+        "lts__d_sectors_fill_device.sum",
+        "dram__bytes_read.sum",
+        "dram__bytes_write.sum",
+    ),
+    # Verified strict P=1 in PM sampling mode (down to 32 ns on B200): real-time SM/TC/DRAM + TEX L2 hit-rate waveform.
+    "pm-l2": (
+        "sm__cycles_active.sum",
+        "sm__pipe_tensor_cycles_active_realtime.sum",
+        "lts__t_sectors_srcunit_tex.sum",
+        "lts__average_t_sector_hit_rate_srcunit_tex_realtime.pct",
+        "dram__bytes_read.sum",
+        "dram__bytes_write.sum",
+    ),
+}
+
+
+def resolve_metrics(spec: str | None) -> str | None:
+    """Expand `@preset` (or bare preset names from `METRIC_PRESETS`) inside a comma-separated metric spec."""
+    if spec is None:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok.startswith("@"):
+            name = tok[1:]
+            if name not in METRIC_PRESETS:
+                avail = ", ".join(f"@{k}" for k in sorted(METRIC_PRESETS))
+                raise ValueError(f"Unknown metric preset {tok!r}; available presets: {avail}")
+            expanded = METRIC_PRESETS[name]
+        elif tok in METRIC_PRESETS:
+            expanded = METRIC_PRESETS[tok]
+        else:
+            expanded = (tok,)
+        for m in expanded:
+            if m not in seen:
+                seen.add(m)
+                out.append(m)
+    return ",".join(out) if out else None
+
+
 def native_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "native" / "build"
 
@@ -64,7 +138,9 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
     if kernel:
         env["ARGUS_KERNEL"] = kernel
     if metrics:
-        env["ARGUS_METRICS"] = metrics
+        env["ARGUS_METRICS"] = resolve_metrics(metrics) or metrics
+    elif env.get("ARGUS_METRICS"):
+        env["ARGUS_METRICS"] = resolve_metrics(env["ARGUS_METRICS"]) or env["ARGUS_METRICS"]
     if rm_cfg:
         env["ARGUS_RM_CFG"] = rm_cfg
     if rm_regops:

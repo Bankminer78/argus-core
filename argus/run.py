@@ -446,6 +446,221 @@ class Run:
         p = self.dir / "manifest.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
+    def floors(self, range_idx: int = -1, *, launch: int | None = None) -> dict[str, Any]:
+        """Return a normalized 3-floor summary dict for a captured launch (`range_idx=-1` = last launch).
+
+        Joins `manifest()['floors']` (when present) against captured `P=1` SM / L1TEX / LTS / DRAM counters,
+        computing `cmfu_active`, `cmfu_elapsed`, `cmfu_slowest_sm`, `skew`, `xbar_bytes_per_clk_sm`,
+        `d_star_ratio`, `l2_star_ratio`, and (when `@l2-miss` / `@l2-hit` counters are present)
+        eviction-priority `l2_miss_bytes` / `l2_hit_bytes` (`evict_last` = PERSISTING, `evict_normal`,
+        `evict_normal_demote`, `evict_first`, plus `dram_fill_device`).
+        """
+        idx = launch if launch is not None else range_idx
+        u_all = self.units()
+        s_all = self.samples()
+        rids: list[int] = []
+        if u_all is not None and u_all.range_idx is not None and len(u_all.range_idx):
+            rids = sorted({int(x) for x in u_all.range_idx.tolist()})
+        elif s_all and "range" in s_all and len(s_all["range"]):
+            rids = sorted({int(x) for x in s_all["range"].tolist()})
+        else:
+            rids = sorted({int(r.get("range", 0)) for r in self.launches() if r.get("kind") in ("range", "pm")})
+        if not rids:
+            raise FileNotFoundError(f"No samples or units data available in {self.dir}")
+        if idx < 0:
+            rid = rids[idx]
+        elif idx in rids:
+            rid = idx
+        else:
+            raise IndexError(f"Range {idx} not found in {self.dir}; available: {rids}")
+
+        u: UnitSeries | None = None
+        try:
+            u = self.units(range_idx=rid)
+        except FileNotFoundError:
+            u = None
+        s: dict[str, np.ndarray] = {}
+        try:
+            s = self.samples(range_idx=rid)
+        except FileNotFoundError:
+            s = {}
+
+        def _total(metric: str) -> float | None:
+            if u is not None and metric in u:
+                return float(np.asarray(u[metric].values, dtype=np.float64).sum())
+            if metric in s and len(s[metric]):
+                return float(np.asarray(s[metric], dtype=np.float64).sum())
+            return None
+
+        def _per_sm_vec(metric: str) -> np.ndarray | None:
+            if u is not None and metric in u:
+                return self.per_sm(metric, range_idx=rid).sum(axis=0)
+            return None
+
+        out: dict[str, Any] = {"range_idx": rid}
+        lrec = next((r for r in self.launches() if r.get("kind") in ("range", "pm") and int(r.get("range", -1)) == rid), None)
+        if lrec is not None:
+            if lrec.get("kernel"):
+                out["kernel"] = lrec["kernel"]
+            if "wall_us" in lrec:
+                out["wall_us"] = float(lrec["wall_us"])
+
+        tc_metric = next(
+            (m for m in ("sm__pipe_tensor_cycles_active.sum", "sm__pipe_tensor_cycles_active_realtime.sum")
+             if (u is not None and m in u) or m in s),
+            None,
+        )
+        tc_sm = _per_sm_vec(tc_metric) if tc_metric else None
+        active_sm = _per_sm_vec("sm__cycles_active.sum")
+        elapsed_sm = _per_sm_vec("sm__cycles_elapsed.sum")
+
+        if tc_sm is not None:
+            tc_sum: float | None = float(tc_sm.sum())
+        elif tc_metric is not None:
+            raw_tc = _total(tc_metric)
+            div = 4.0 if tc_metric == "sm__pipe_tensor_cycles_active.sum" else 1.0
+            tc_sum = (raw_tc / div) if raw_tc is not None else None
+        else:
+            tc_sum = None
+        active_sum = float(active_sm.sum()) if active_sm is not None else _total("sm__cycles_active.sum")
+        elapsed_sum = float(elapsed_sm.sum()) if elapsed_sm is not None else _total("sm__cycles_elapsed.sum")
+
+        num_sms = (
+            len(active_sm) if active_sm is not None
+            else (len(elapsed_sm) if elapsed_sm is not None else (len(tc_sm) if tc_sm is not None else None))
+        )
+        if num_sms is not None:
+            out["num_sms"] = int(num_sms)
+        if active_sm is not None:
+            out["active_sms"] = int(np.count_nonzero(active_sm > 0))
+        if tc_sum is not None:
+            out["tc_cycles_sm_sum"] = tc_sum
+        if active_sum is not None:
+            out["active_cycles_sm_sum"] = active_sum
+        if elapsed_sum is not None:
+            out["elapsed_cycles_sm_sum"] = elapsed_sum
+
+        active_max_sm = float(active_sm.max()) if (active_sm is not None and len(active_sm)) else None
+        elapsed_max_sm = float(elapsed_sm.max()) if (elapsed_sm is not None and len(elapsed_sm)) else None
+        if active_max_sm is not None:
+            out["active_cycles_max_sm"] = active_max_sm
+        if elapsed_max_sm is not None:
+            out["elapsed_cycles_max_sm"] = elapsed_max_sm
+
+        if tc_sum is not None and active_sum is not None and active_sum > 0:
+            out["cmfu_active"] = tc_sum / active_sum
+        if tc_sum is not None and elapsed_sum is not None and elapsed_sum > 0:
+            out["cmfu_elapsed"] = tc_sum / elapsed_sum
+        if tc_sum is not None and num_sms:
+            denom_max = active_max_sm if (active_max_sm and active_max_sm > 0) else elapsed_max_sm
+            if denom_max and denom_max > 0:
+                out["cmfu_slowest_sm"] = tc_sum / (float(num_sms) * denom_max)
+        if active_sm is not None and active_max_sm and active_max_sm > 0:
+            nz = active_sm[active_sm > 0]
+            out["skew"] = (1.0 - float(nz.mean()) / active_max_sm) if len(nz) else 0.0
+
+        dram_rd = _total("dram__bytes_read.sum")
+        dram_wr = _total("dram__bytes_write.sum")
+        xbar_rd = _total("l1tex__m_xbar2l1tex_read_bytes.sum")
+        l2_rd_sec = _total("lts__t_sectors_srcunit_tex_op_read.sum")
+        l2_wr_sec = _total("lts__t_sectors_srcunit_tex_op_write.sum")
+        l2_red_sec = _total("lts__t_sectors_srcunit_tex_op_red.sum")
+        l2_rd = l2_rd_sec * 32.0 if l2_rd_sec is not None else None
+
+        if dram_rd is not None:
+            out["dram_read_bytes"] = dram_rd
+        if dram_wr is not None:
+            out["dram_write_bytes"] = dram_wr
+        if xbar_rd is not None:
+            out["xbar_read_bytes"] = xbar_rd
+            if active_sum is not None and active_sum > 0:
+                out["xbar_bytes_per_clk_sm"] = xbar_rd / active_sum
+        if l2_rd is not None:
+            out["l2_read_bytes"] = l2_rd
+        if l2_wr_sec is not None:
+            out["l2_write_bytes"] = l2_wr_sec * 32.0
+        if l2_red_sec is not None:
+            out["l2_red_bytes"] = l2_red_sec * 32.0
+
+        miss_map = (
+            ("evict_last", "lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_miss.sum"),
+            ("evict_normal", "lts__t_sectors_srcunit_tex_op_read_evict_normal_lookup_miss.sum"),
+            ("evict_normal_demote", "lts__t_sectors_srcunit_tex_op_read_evict_normal_demote_lookup_miss.sum"),
+            ("evict_first", "lts__t_sectors_srcunit_tex_op_read_evict_first_lookup_miss.sum"),
+            ("tex_op_read_total", "lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum"),
+            ("tex_total", "lts__t_sectors_srcunit_tex_lookup_miss.sum"),
+            ("total", "lts__t_sectors_lookup_miss.sum"),
+            ("dram_fill_device", "lts__d_sectors_fill_device.sum"),
+        )
+        miss_bytes = {k: v * 32.0 for k, m in miss_map if (v := _total(m)) is not None}
+        if miss_bytes:
+            out["l2_miss_bytes"] = miss_bytes
+
+        hit_map = (
+            ("evict_last", "lts__t_sectors_srcunit_tex_op_read_evict_last_lookup_hit.sum"),
+            ("evict_normal", "lts__t_sectors_srcunit_tex_op_read_evict_normal_lookup_hit.sum"),
+            ("evict_normal_demote", "lts__t_sectors_srcunit_tex_op_read_evict_normal_demote_lookup_hit.sum"),
+            ("evict_first", "lts__t_sectors_srcunit_tex_op_read_evict_first_lookup_hit.sum"),
+            ("tex_op_read_total", "lts__t_sectors_srcunit_tex_op_read_lookup_hit.sum"),
+            ("total", "lts__t_sectors_lookup_hit.sum"),
+        )
+        hit_bytes = {k: v * 32.0 for k, m in hit_map if (v := _total(m)) is not None}
+        if hit_bytes:
+            out["l2_hit_bytes"] = hit_bytes
+
+        raw_f = self.manifest().get("floors")
+        mf: dict[str, Any] = {}
+        if isinstance(raw_f, dict):
+            mf = raw_f
+        elif isinstance(raw_f, list) and raw_f:
+            matched = next((r for r in raw_f if isinstance(r, dict) and r.get("range_idx") == rid), None)
+            if matched is not None:
+                mf = matched
+            else:
+                cand = raw_f[idx] if (-len(raw_f) <= idx < len(raw_f)) else raw_f[0]
+                if isinstance(cand, dict):
+                    mf = cand
+
+        if mf:
+            out["manifest_floors"] = dict(mf)
+
+            def _pick_pos(keys: tuple[str, ...]) -> float | None:
+                for k in keys:
+                    v = mf.get(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                        return float(v)
+                return None
+
+            d_star = _pick_pos(("d_star_bytes", "d_star_dag_bytes", "dram_read_floor_bytes", "dram_floor_bytes", "d_star"))
+            l2_star = _pick_pos(("l2_star_bytes", "l2_star_dag_bytes", "l2_read_floor_bytes", "l2_floor_bytes", "l2_star"))
+            xbar_star = _pick_pos(("xbar_star_bytes", "xbar_read_floor_bytes", "l1tex_read_floor_bytes"))
+
+            if d_star is not None:
+                out["d_star_bytes"] = d_star
+                if dram_rd is not None:
+                    out["d_star_ratio"] = dram_rd / d_star
+            if xbar_star is not None:
+                out["xbar_star_bytes"] = xbar_star
+                if xbar_rd is not None:
+                    out["xbar_star_ratio"] = xbar_rd / xbar_star
+            if l2_star is not None:
+                out["l2_star_bytes"] = l2_star
+                if xbar_rd is not None:
+                    out["xbar_read_ratio"] = xbar_rd / l2_star
+                if l2_rd is not None:
+                    out["lts_read_ratio"] = l2_rd / l2_star
+                if xbar_star is not None and l2_rd is not None:
+                    out["l2_star_ratio"] = l2_rd / l2_star
+                    out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+                elif xbar_rd is not None:
+                    out["l2_star_ratio"] = xbar_rd / l2_star
+                    out["l2_star_metric"] = "l1tex__m_xbar2l1tex_read_bytes.sum"
+                elif l2_rd is not None:
+                    out["l2_star_ratio"] = l2_rd / l2_star
+                    out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+
+        return out
+
     def op_marks(self) -> list[dict[str, int]]:
         """Load device-side ArgusOpMark records from op_marks.bin (32 B struct), op_marks.csv, or manifest['op_marks']."""
         rows: list[dict[str, int]] = []

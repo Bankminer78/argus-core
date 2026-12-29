@@ -22,7 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--mode", choices=["pc", "pm", "range", "rm", "pc+rm"], default="pm")
     p_c.add_argument("--out", required=True, help="Output capture directory")
     p_c.add_argument("--tag", default="cap")
-    p_c.add_argument("--metrics", default=None, help="Comma-separated CUPTI metric names")
+    p_c.add_argument("--metrics", default=None, help="Comma-separated CUPTI metric names or @preset (@l2-miss, @l2-hit, @pm-l2)")
     p_c.add_argument("--interval-ns", type=int, default=100, help="PM sampling interval in ns (32 ns floor on B200)")
     p_c.add_argument("--period", type=int, default=8, help="PC sampling log2(SM cycles), 5..31")
     p_c.add_argument("--kernel", default="", help="Optional kernel name substring filter")
@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_m = sub.add_parser("metrics", help="List available CUPTI metrics on the live GPU")
     p_m.add_argument("--mode", choices=["range", "pm"], default="range")
+    p_m.add_argument("--pm", action="store_const", const="pm", dest="mode", help="Shorthand for --mode pm")
     p_m.add_argument("filter", nargs="?", default="")
 
     p_i = sub.add_parser("info", help="Print JSON summary of a capture directory")
@@ -74,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
                 op_marks=args.op_marks, cubins=args.cubin or None,
                 lock_path=args.lock or None, retries=args.retries,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(json.dumps(open_run(out, tag=args.tag).meta(), indent=2, allow_nan=False))
@@ -86,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(m)
         except BrokenPipeError:
             return 0
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         return 0

@@ -36,6 +36,10 @@ python3 -m argus capture --mode pm --interval-ns 32 \
 # 4. Capture per-unit per-launch counters in 1 pass (zero replay; includes Range-only L1/L2 read metrics)
 python3 -m argus capture --mode range --out ./cap_range -- ./my_binary
 
+# 4b. Strict P=1 L2 persisting vs normal vs evict_first miss/hit attribution (verified on B200 GB100)
+python3 -m argus capture --mode range --strict-metrics --metrics @l2-miss --manifest plan.json --out ./cap_l2miss -- ./my_binary
+python3 -m argus capture --mode range --strict-metrics --metrics @l2-hit  --manifest plan.json --out ./cap_l2hit  -- ./my_binary
+
 # 5. Capture raw joint PC samples (SM x warp x PC x stall x local order)
 python3 -m argus capture --mode pc --period 8 --out ./cap_pc -- ./my_binary
 
@@ -61,6 +65,7 @@ s  = run.samples()              # dict[str, np.ndarray]: exact int64 idx/range/t
 u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum") supports .shape, [launch_idx], np.asarray(...) -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 counts!
 tc_sm = run.per_sm("sm__pipe_tensor_cycles_active.sum")  # canonical (T, 148) float64 per-SM array (auto-normalizes 592-SMSP /4 and 74-TPC -> 148-SM!)
 el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) float64 -> tc_sm / el_sm is direct per-SM Cycle MFU!
+f = run.floors()                                         # 3-floor summary dict (cmfu_active, cmfu_slowest_sm, xbar_bytes_per_clk_sm, d_star_ratio, l2_star_ratio, l2_miss_bytes/l2_hit_bytes)
 run.label_roles({"Role_D": (0x0250, 0x4600), "Role_M": (0x4600, 0x5600), "Role_L": (0x6400, 0x6c00)})  # programmatic PC-interval role labeling for pc.role / pc_agg.role
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
@@ -95,6 +100,7 @@ Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, na
   - Default strict `P=1` `range` includes **`lts__t_sectors_srcunit_tex_op_read.sum`** (pre-multicast L2 TEX/TMA reads, `× 32 B`), **`lts__t_sectors_srcunit_tex_op_write.sum`** (L2 TEX/TMA store sectors for `UTMASTG`, `× 32 B`), and **`lts__t_sectors_srcunit_tex_op_red.sum`** (L2 TEX/TMA atomic/reduction sectors for `UTMAREDG.2D.ADD`, `× 32 B`), all 184 LTS slices per-unit exact in 1 pass. In `pm` sampling mode, the default `P=1` list includes `lts__t_sectors_srcunit_tex.sum`.
   - `l1tex__m_xbar2l1tex_read_bytes.sum` (148 SMs on B200, default `P=1` `range`) measures **post-fanout L1TEX ingress** (byte-exact for unicast without remote-die double-counting, but counts each multicast destination SM).
   - For **SMEM→XBAR TMA writeback port ceilings** (`l1tex__m_l1tex2xbar_write_bytes.sum`, which requires `P=2` on B200 due to L1TEX PM muxing), pass `--allow-replay --metrics sm__cycles_active.sum,l1tex__m_l1tex2xbar_write_bytes.sum,lts__t_sectors_srcunit_tex_op_write.sum,lts__t_sectors_srcunit_tex_op_red.sum` (or single-pass `l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_st.sum` / `l1tex__m_l1tex2xbar_write_bytes_mem_global_op_tma_red.sum` when isolating TMA store/reduction traffic).
+  - **Strict `P=1` L2 eviction-priority miss/hit attribution (`@l2-miss`, `@l2-hit`, `@pm-l2`):** On GB100, each LTS slice's `lts__t_sectors*` tag-stage PM bank selects one lookup filter per pass (`all` vs `lookup_miss` vs `lookup_hit`), so combining total + miss or hit + miss requires `P=2`. Use `--metrics @l2-miss` (`14` metrics, strict `P=1` alongside SM/TC/L1TEX/DRAM) to attribute every L2 read miss across all 184 LTS slices into `evict_last` (`PERSISTING` window), `evict_normal` (set-associative conflict evictions), `evict_normal_demote`, and `evict_first` (streaming bypass), plus `lts__d_sectors_fill_device.sum` (per-slice HBM fills vs cross-die peer-L2 fetches) — exact sector conservation `evict_last + evict_normal + evict_normal_demote + evict_first == lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum` verified live on B200. Use `--metrics @l2-hit` (`13` metrics, strict `P=1`) for the symmetric eviction-priority hit breakdown, and `--mode pm --metrics @pm-l2` (`6` metrics, strict `P=1`) for 32 ns real-time TEX L2 hit-rate waveforms (`lts__average_t_sector_hit_rate_srcunit_tex_realtime.pct`).
   - `lts__t_sectors.sum` includes reads, writes, and atomics.
 
 ---
