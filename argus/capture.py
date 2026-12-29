@@ -132,20 +132,87 @@ def _filter_sass_by_kernel(sass_text: str, kernel: str, captured_kernels: set[st
     return "\n".join(kept) + ("\n" if kept else "")
 
 
-def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
-                       cubins: list[str | Path] | None = None,
-                       kernel: str = "") -> None:
+def _find_missing_ancestors(target: Path) -> list[Path]:
+    """Return paths from `target` upward that do not exist yet (for chowning newly created dirs)."""
+    missing: list[Path] = []
+    cur = target
+    while not cur.exists() and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    return missing
+
+
+def _resolve_caller_uid_gid(out_dir: Path, existing_parent: Path | None = None) -> tuple[int, int] | None:
+    """Resolve non-root caller (uid, gid) when running under sudo or inside a user-owned parent dir."""
+    if os.geteuid() != 0:
+        return None
+    su, sg = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if su is not None and sg is not None:
+        try:
+            uid, gid = int(su), int(sg)
+            if uid > 0 or gid > 0:
+                return (uid, gid)
+        except ValueError:
+            pass
+    cand = existing_parent
+    if cand is None:
+        cur = out_dir.parent
+        while not cur.exists() and cur != cur.parent:
+            cur = cur.parent
+        cand = cur
+    try:
+        st = cand.stat()
+        if st.st_uid != 0:
+            return (st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    return None
+
+
+def chown_to_caller(out_dir: Path, *, extra_dirs: list[Path] | None = None,
+                    existing_parent: Path | None = None) -> None:
+    """Hand ownership of `out_dir`, all files inside it (including dotfiles), and newly created
+    ancestor directories back to the invoking non-root user when running under sudo."""
+    ug = _resolve_caller_uid_gid(out_dir, existing_parent=existing_parent)
+    if ug is None:
+        return
+    uid, gid = ug
+
+    def _safe_lchown(p: Path) -> None:
+        try:
+            os.lchown(p, uid, gid)
+        except OSError:
+            pass
+
+    for d in (extra_dirs or []):
+        if d.exists():
+            _safe_lchown(d)
+    if not out_dir.exists():
+        return
+    _safe_lchown(out_dir)
+    for root, dirs, files in os.walk(out_dir):
+        rp = Path(root)
+        for name in dirs:
+            _safe_lchown(rp / name)
+        for name in files:
+            _safe_lchown(rp / name)
+
+
+def disassemble_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
+                             cubins: list[str | Path] | None = None,
+                             kernel: str = "", write_file: bool = True) -> str:
     """Disassemble runtime-loaded cubins, explicit --cubin files, and executable/.cubin/.fatbin/.so cmd tokens.
 
     When `kernel` (`--kernel`) is set, skips unrelated ELF cubins and filters `sass.txt` to matching functions
-    so PyTorch processes don't dump 300k+ unrelated library SASS rows.
+    so PyTorch processes don't dump 300k+ unrelated library SASS rows. Returns the disassembled SASS text
+    and writes `out_dir / "sass.txt"` when `write_file=True` and `out_dir` is writable.
     """
     cuobj = shutil.which("cuobjdump")
     if not cuobj:
         for p in sorted(Path("/usr/local").glob("cuda*/bin/cuobjdump"), reverse=True):
             cuobj = str(p); break
     if not cuobj:
-        return
+        return ""
 
     captured_kernels: set[str] = set()
     lf = out_dir / f"{tag}_launches.jsonl"
@@ -161,7 +228,10 @@ def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
 
     candidates: list[Path] = []
     # 1. Runtime-captured cubins from CUPTI MODULE_LOADED (covers cuModuleLoad, cuModuleLoadData, Triton, JIT)
-    candidates.extend(sorted(out_dir.glob(f"{tag}_mod*.cubin")))
+    mod_cubins = sorted(out_dir.glob(f"{tag}_mod*.cubin"))
+    if not mod_cubins:
+        mod_cubins = sorted(out_dir.glob("*_mod*.cubin"))
+    candidates.extend(mod_cubins)
     # 2. Explicit --cubin paths
     for c in (cubins or []):
         p = Path(c)
@@ -200,8 +270,27 @@ def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
             out_txt = _filter_sass_by_kernel(r.stdout, kernel, captured_kernels) if kernel else r.stdout
             if out_txt.strip():
                 chunks.append(out_txt)
-    if chunks:
-        (out_dir / "sass.txt").write_text("\n".join(chunks))
+    text = "\n".join(chunks)
+    if text and write_file:
+        sass_path = out_dir / "sass.txt"
+        try:
+            sass_path.write_text(text)
+            if os.geteuid() == 0:
+                try:
+                    st = out_dir.stat()
+                    if st.st_uid != 0:
+                        os.lchown(sass_path, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return text
+
+
+def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
+                       cubins: list[str | Path] | None = None,
+                       kernel: str = "") -> None:
+    disassemble_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=kernel, write_file=True)
 
 
 def _is_void_capture(out_dir: Path, tag: str, mode: str) -> bool:
@@ -246,6 +335,8 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             dump_sass: bool = True, **kwargs) -> Path:
     """Run `cmd` under Argus telemetry with built-in flock serialization and void-capture auto-retry."""
     out_dir = Path(out).resolve()
+    missing_ancestors = _find_missing_ancestors(out_dir)
+    existing_parent = missing_ancestors[-1].parent if missing_ancestors else out_dir.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
     env = build_env(mode=mode, out=out_dir, tag=tag, **kwargs)
@@ -303,25 +394,18 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             import sys
             print(f"[argus] warning: --op-marks {op_marks!r} not found after capture", file=sys.stderr)
 
+    kernel_filter = str(kwargs.get("kernel", "") or "")
     if dump_sass:
-        _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=str(kwargs.get("kernel", "") or ""))
+        _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=kernel_filter)
 
-    meta = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
+    meta: dict[str, object] = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
+    if kernel_filter:
+        meta["kernel"] = kernel_filter
     (out_dir / "argus_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
-    # When invoked via sudo, hand ownership of out_dir and its files back to SUDO_UID:SUDO_GID
-    # so non-root post-processing scripts can freely write into out_dir.
-    if os.geteuid() == 0 and "SUDO_UID" in os.environ and "SUDO_GID" in os.environ:
-        try:
-            uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
-            os.chown(out_dir, uid, gid)
-            for p in out_dir.rglob("*"):
-                try:
-                    os.chown(p, uid, gid)
-                except OSError:
-                    pass
-        except (ValueError, OSError):
-            pass
+    # When invoked via sudo, hand ownership of out_dir, all files inside it, and any newly created
+    # parent directories back to the non-root caller so unprivileged cleanup/analysis works cleanly.
+    chown_to_caller(out_dir, extra_dirs=missing_ancestors, existing_parent=existing_parent)
 
     return out_dir
 

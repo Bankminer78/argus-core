@@ -26,12 +26,12 @@ def _sorted_range_files(paths: list[Path]) -> list[Path]:
     return sorted(paths, key=lambda p: (_range_num(p), p.name))
 
 
-def parse_sass(path: str | Path) -> list[dict[str, Any]]:
-    """Parse `cuobjdump --dump-sass` output into deduplicated (func, pc_offset, op, text, hex)."""
+def parse_sass_text(text: str) -> list[dict[str, Any]]:
+    """Parse `cuobjdump --dump-sass` text into deduplicated (func, pc_offset, op, text, hex)."""
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
     cur_fn = "?"
-    for line in Path(path).read_text(errors="replace").splitlines():
+    for line in text.splitlines():
         s = line.strip()
         if s.startswith("Function :"):
             cur_fn = s.split(":", 1)[1].strip()
@@ -48,6 +48,11 @@ def parse_sass(path: str | Path) -> list[dict[str, Any]]:
             op = toks[1] if (toks and toks[0].startswith("@")) else (toks[0] if toks else "")
             rows.append({"func": cur_fn, "pc_offset": off, "op": op, "text": txt, "hex": m.group(3) or ""})
     return rows
+
+
+def parse_sass(path: str | Path) -> list[dict[str, Any]]:
+    """Parse `cuobjdump --dump-sass` output file into deduplicated (func, pc_offset, op, text, hex)."""
+    return parse_sass_text(Path(path).read_text(errors="replace"))
 
 
 def _read_samples_csv(path: Path) -> dict[str, np.ndarray]:
@@ -86,6 +91,7 @@ class Run:
             cand = lf[0].name.replace("_launches.jsonl", "") if lf else (pf[0].name.replace("_pma.bin", "") if pf else "cap")
             self.tag = cand
         self._pc_cache: tuple[np.ndarray, dict, dict[int, str]] | None = None
+        self._sass_cache: list[dict[str, Any]] | None = None
         self._units_cache: dict[Path, UnitSeries] = {}
         self._db: sqlite3.Connection | None = None
         self._loaded_tables: set[str] = set()
@@ -311,8 +317,21 @@ class Run:
         return series
 
     def sass(self) -> list[dict[str, Any]]:
+        if self._sass_cache is not None:
+            return self._sass_cache
         p = self.dir / "sass.txt"
-        return parse_sass(p) if p.exists() else []
+        if p.exists():
+            self._sass_cache = parse_sass(p)
+            return self._sass_cache
+        if list(self.dir.glob(f"{self.tag}_mod*.cubin")) or list(self.dir.glob("*_mod*.cubin")):
+            from .capture import disassemble_sass_sources
+            kernel = str(self._meta.get("kernel", "") or "")
+            txt = disassemble_sass_sources([], self.dir, tag=self.tag, kernel=kernel, write_file=True)
+            if txt:
+                self._sass_cache = parse_sass_text(txt)
+                return self._sass_cache
+        self._sass_cache = []
+        return self._sass_cache
 
     def manifest(self) -> dict[str, Any]:
         p = self.dir / "manifest.json"

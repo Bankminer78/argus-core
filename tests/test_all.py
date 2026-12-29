@@ -594,6 +594,119 @@ def test_issues_20_21_22_multilaunch_domains_and_roles() -> None:
         assert len(r2.sql("SELECT name, pc_start, pc_end FROM roles")) == 2
 
 
+def test_issue24_lazy_sass_auto_teardown_and_chown():
+    """Issue #24: lazy Run.sass() decode of cap_mod*.cubin, argus.auto atexit SASS+chown, and chown_to_caller."""
+    import os
+    import subprocess
+    import sys
+    from argus.capture import _find_missing_ancestors, chown_to_caller
+
+    fake_sass = (
+        "code for sm_100a\n"
+        "\tFunction : kmin\n"
+        "        /*0000*/                   NOP ;                   /* 0x0000000000007918 */\n"
+        "        /*0010*/                   UTCOMMA.16B R0, R2 ;    /* 0x0000000000001234 */\n"
+        "\tFunction : other_fn\n"
+        "        /*0000*/                   EXIT ;                  /* 0x000000000000794d */\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "cuobjdump"
+        stub.write_text(f"#!/bin/sh\ncat <<'EOF'\n{fake_sass}EOF\n")
+        stub.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{bin_dir}:{old_path}"
+        try:
+            # 1) Lazy Run.sass() on a dir with cap_mod32.cubin and NO sass.txt
+            p1 = Path(td) / "lazy_dir"
+            p1.mkdir()
+            (p1 / "cap_mod32.cubin").write_bytes(b"\x7fELF...kmin...other_fn...")
+            r1 = argus.open(p1, tag="cap")
+            rows = r1.sass()
+            assert len(rows) == 3 and rows[0]["func"] == "kmin" and rows[1]["op"] == "UTCOMMA.16B"
+            assert (p1 / "sass.txt").exists()
+            assert len(r1.sql("SELECT * FROM sass WHERE func='kmin'")) == 2
+
+            # 2) Read-only dir still lazily decodes in memory without crashing
+            p_ro = Path(td) / "ro_dir"
+            p_ro.mkdir()
+            (p_ro / "cap_mod0.cubin").write_bytes(b"\x7fELF...kmin...")
+            p_ro.chmod(0o555)
+            try:
+                r_ro = argus.open(p_ro, tag="cap")
+                assert len(r_ro.sass()) == 3
+                assert len(r_ro.sql("SELECT * FROM sass")) == 3
+            finally:
+                p_ro.chmod(0o755)
+
+            # 3) argus.auto atexit teardown runs disassemble_sass_sources with ARGUS_KERNEL filter
+            p_auto = Path(td) / "auto_dir"
+            p_auto.mkdir()
+            (p_auto / "cap_mod32.cubin").write_bytes(b"\x7fELF...kmin...other_fn...")
+            env = dict(os.environ)
+            env.update({
+                "PYTHONPATH": str(Path(__file__).resolve().parent.parent),
+                "ARGUS_ACTIVE": "1",
+                "ARGUS_MODE": "range",
+                "ARGUS_OUT": str(p_auto),
+                "ARGUS_TAG": "cap",
+                "ARGUS_KERNEL": "kmin",
+            })
+            rc = subprocess.run([sys.executable, "-c", "import argus.auto"], env=env, check=False).returncode
+            assert rc == 0
+            assert (p_auto / "sass.txt").exists() and (p_auto / "argus_meta.json").exists()
+            ra = argus.open(p_auto)
+            assert [r["func"] for r in ra.sass()] == ["kmin", "kmin"]
+            assert len(ra.sql("SELECT * FROM sass")) == 2
+        finally:
+            os.environ["PATH"] = old_path
+
+        # 4) chown_to_caller: SUDO_UID/SUDO_GID + newly created ancestors + dotfiles + parent fallback
+        parent = Path(td) / "user_scratch"
+        parent.mkdir()
+        target = parent / "sub1" / "cap"
+        missing = _find_missing_ancestors(target)
+        assert missing == [target, parent / "sub1"]
+        target.mkdir(parents=True)
+        (target / ".cap_seq").write_text("1\n")
+        (target / "cap_mod0.cubin").write_bytes(b"x")
+
+        calls: list[tuple[Path, int, int]] = []
+        orig_geteuid, orig_lchown = os.geteuid, os.lchown
+        old_su, old_sg = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+        try:
+            os.geteuid = lambda: 0  # type: ignore[assignment]
+            os.lchown = lambda p, u, g: calls.append((Path(p), u, g))  # type: ignore[assignment]
+            os.environ["SUDO_UID"] = "1042"
+            os.environ["SUDO_GID"] = "1043"
+            chown_to_caller(target, extra_dirs=missing, existing_parent=parent)
+            seen_paths = {p for p, u, g in calls if (u, g) == (1042, 1043)}
+            assert (parent / "sub1") in seen_paths
+            assert target in seen_paths
+            assert (target / ".cap_seq") in seen_paths
+            assert (target / "cap_mod0.cubin") in seen_paths
+
+            # Fallback to existing_parent owner when SUDO_UID/SUDO_GID stripped (e.g. sudo -n env -i)
+            calls.clear()
+            os.environ.pop("SUDO_UID", None)
+            os.environ.pop("SUDO_GID", None)
+            p_st = parent.stat()
+            if p_st.st_uid != 0:
+                chown_to_caller(target, extra_dirs=missing, existing_parent=parent)
+                assert any(p == (target / ".cap_seq") and (u, g) == (p_st.st_uid, p_st.st_gid) for p, u, g in calls)
+        finally:
+            os.geteuid, os.lchown = orig_geteuid, orig_lchown  # type: ignore[assignment]
+            if old_su is None:
+                os.environ.pop("SUDO_UID", None)
+            else:
+                os.environ["SUDO_UID"] = old_su
+            if old_sg is None:
+                os.environ.pop("SUDO_GID", None)
+            else:
+                os.environ["SUDO_GID"] = old_sg
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -610,4 +723,5 @@ if __name__ == "__main__":
     test_issue18_info_units_metric_and_pc_agg()
     test_issue19_preceding_helper_kernel_pc_base()
     test_issues_20_21_22_multilaunch_domains_and_roles()
+    test_issue24_lazy_sass_auto_teardown_and_chown()
     print("ALL argus-core unit tests PASSED!")
