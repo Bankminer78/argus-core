@@ -809,6 +809,63 @@ def test_issues_25_27_pc_base_prologue_and_schema_and_unit_array():
         assert coal[0].exact and np.array_equal(coal[0].values, np.array([[0, 10, 20, 30]], np.uint64))
 
 
+def test_issue28_truncated_elf_st_size_cupti_prefix():
+    """Issue #28: truncated ELF st_size (512 B CUPTI prefix vs 28,656 B SASS) must NOT shift base +8720 B."""
+    from argus.pma import _calibrate_pc_base, SM100_KEYMAP
+
+    true_base = 0x7C8AB15B0C00  # 128 B aligned
+    # 1,792 SASS instructions spanning 0..28,656 B (0x0000..0x6ff0)
+    sass_rows = []
+    anchors = {496: "UCGABAR_WAIT", 9216: "BAR.SYNC", 20224: "UCGABAR_WAIT", 26176: "BAR.SYNC.DEFER_BLOCKING"}
+    for off in range(0, 28672, 16):
+        sass_rows.append({"func": "kmin", "pc_offset": off, "op": anchors.get(off, "FFMA"), "text": "", "hex": ""})
+    sass_offs = {r["pc_offset"] for r in sass_rows}
+
+    # Exact Issue #28 distribution:
+    # - CUPTI only reports prefix [0..496] (29 unique offsets, 842 samples, 735 at 496 barrier)
+    # - PMA has 88,704 samples across 0..28,656: 40% in [0..9200), 21.2% (18,798) at 9216 (Role D BAR.SYNC),
+    #   and ~38% above 9216.
+    cupti_counts = {off: 4 for off in range(0, 448, 16)}
+    cupti_counts[496] = 735
+    cupti_stalls = {(off, "selected"): 4 for off in range(0, 448, 16)}
+    cupti_stalls[(496, "barrier")] = 735
+
+    pcs_list = []
+    stalls_list = []
+    # Prefix [0..496]: matches CUPTI (~842 samples)
+    for off, c in cupti_counts.items():
+        pcs_list.extend([true_base + off] * c)
+        stalls_list.extend([2 if off == 496 else 17] * c)
+    # Body [1024..9200) (~35,000 samples = ~40% below 9216)
+    for off in range(1024, 9200, 128):
+        pcs_list.extend([true_base + off] * 550)
+        stalls_list.extend([8] * 550)
+    # Hot Role D BAR.SYNC at 9216 (18,798 samples = 21.2%, stall=barrier!)
+    pcs_list.extend([true_base + 9216] * 18798)
+    stalls_list.extend([2] * 18798)
+    # Upper roles [12000..28656] (~34,000 samples)
+    pcs_list.extend([true_base + 20224] * 12000)
+    stalls_list.extend([2] * 12000)
+    pcs_list.extend([true_base + 26192] * 10000)
+    stalls_list.extend([2] * 10000)
+    pcs_list.extend([true_base + 28000] * 12000)
+    stalls_list.extend([17] * 12000)
+
+    pcs = np.asarray(pcs_list, dtype=np.uint64)
+    stalls = np.asarray(stalls_list, dtype=np.uint8)
+    got = _calibrate_pc_base(
+        pcs, cupti_counts, sass_offsets=sass_offs,
+        stalls=stalls, keymap=SM100_KEYMAP, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
+    )
+    assert got == true_base, f"Expected 0x{true_base:x}, got 0x{got:x} (delta={got - true_base:+d} B)"
+    # Also test without sass_rows (only sass_offsets + truncated CUPTI)
+    got_no_rows = _calibrate_pc_base(
+        pcs, cupti_counts, sass_offsets=sass_offs,
+        stalls=stalls, keymap=SM100_KEYMAP, cupti_stalls=cupti_stalls, sass_rows=None,
+    )
+    assert got_no_rows == true_base, f"Without sass_rows: expected 0x{true_base:x}, got 0x{got_no_rows:x}"
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -827,4 +884,5 @@ if __name__ == "__main__":
     test_issues_20_21_22_multilaunch_domains_and_roles()
     test_issue24_lazy_sass_auto_teardown_and_chown()
     test_issues_25_27_pc_base_prologue_and_schema_and_unit_array()
+    test_issue28_truncated_elf_st_size_cupti_prefix()
     print("ALL argus-core unit tests PASSED!")

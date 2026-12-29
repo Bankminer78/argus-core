@@ -351,10 +351,9 @@ def _calibrate_pc_base(
     pc_min = int(uniq_pcs[0])
     uniq_list = uniq_pcs.tolist()
     cnt_list = counts.tolist()
-    pma_pc_frac = {p: c / total_samples for p, c in zip(uniq_list, cnt_list)}
 
     # Build per-(pc, stall_name) PMA counts when stalls + keymap are available
-    pma_stall_frac: dict[tuple[int, str], float] = {}
+    pma_stall_cnt: dict[tuple[int, str], int] = {}
     anchor_pma: dict[str, list[tuple[int, int]]] = {k: [] for k in _SASS_ANCHOR_PREFIXES}
     anchor_tot = 0
     if stalls is not None and keymap is not None and len(stalls) == len(pcs):
@@ -366,7 +365,7 @@ def _calibrate_pc_base(
         for p, sk, c in zip(u_p, u_s, u_c):
             sname = keymap.get(sk, "")
             if sname:
-                pma_stall_frac[(p, sname)] = c / total_samples
+                pma_stall_cnt[(p, sname)] = c
                 if sname in anchor_pma:
                     anchor_pma[sname].append((p, c))
                     anchor_tot += c
@@ -384,6 +383,9 @@ def _calibrate_pc_base(
     aligned_pcs = [int(p) for p in uniq_pcs if (int(p) & 0x7F) == 0][:32]
 
     max_sass = max(sass_offsets) if sass_offsets else -1
+    cup_max = max(cupti_counts.keys()) if cupti_counts else -1
+    cupti_truncated = bool(cupti_counts and sass_offsets and max_sass > 0 and cup_max < 0.5 * max_sass)
+
     cand_bases: list[int] = []
     seen_cands: set[int] = set()
 
@@ -395,15 +397,16 @@ def _calibrate_pc_base(
     # 1. CUPTI (raw_pc - cupti_offset) pairs
     if cupti_counts:
         top_idx = np.argsort(counts)[::-1][:12]
+        early_n = 32 if cupti_truncated else 8
         raw_cands = list(dict.fromkeys(
             [int(uniq_pcs[i]) for i in top_idx]
-            + [int(p) for p in uniq_pcs[:8]]
+            + [int(p) for p in uniq_pcs[:early_n]]
             + cluster_starts[:8]
             + aligned_pcs[:8]
         ))
         cup_cands = list(dict.fromkeys(
             [c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:12]]
-            + sorted(cupti_counts.keys())[:8]
+            + sorted(cupti_counts.keys())[: (16 if cupti_truncated else 8)]
         ))
         for r_pc in raw_cands:
             for c_off in cup_cands:
@@ -416,7 +419,7 @@ def _calibrate_pc_base(
             if not a_offs or not anchor_pma[sname]:
                 continue
             for r_pc, _ in anchor_pma[sname][:4]:
-                for a_off in a_offs[:64]:
+                for a_off in a_offs[:128]:
                     _add_cand(r_pc - a_off)
 
     # 3. 16 B-aligned prologue-skip sweep below cluster_starts when SASS stall anchors can disambiguate delta
@@ -437,8 +440,9 @@ def _calibrate_pc_base(
     if not cand_bases:
         return pc_min
 
-    # Precompute normalized CUPTI distributions & prefix sums for O(log U) in_range checks
+    # Precompute normalized CUPTI distributions & prefix sums for O(log U) window/range checks
     cup_set = set(cupti_counts.keys())
+    n_cup = len(cup_set)
     cup_tot = sum(cupti_counts.values()) if cupti_counts else 0
     cup_pc_frac = {o: c / cup_tot for o, c in cupti_counts.items()} if cup_tot > 0 else {}
     cst = cupti_stalls or {}
@@ -447,23 +451,28 @@ def _calibrate_pc_base(
     cum_counts = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
 
     # Score every candidate base
-    scored: list[tuple[int, int, float, float, float, float, int, int]] = []
+    scored: list[tuple[int, int, float, float, float, float, float, int, int]] = []
     max_c_hits = 0
     for base in cand_bases:
         lo_i = int(np.searchsorted(uniq_pcs, base, side="left"))
         in_range = total_samples - int(cum_counts[lo_i])
         if in_range * 2 < total_samples:
             continue
+        if cup_set:
+            hi_i = int(np.searchsorted(uniq_pcs, base + cup_max, side="right"))
+            win_tot = int(cum_counts[hi_i]) - int(cum_counts[lo_i])
+        else:
+            win_tot = 0
+        inv_win = (1.0 / win_tot) if win_tot > 0 else 0.0
+
         c_hits = 0
         c_pc_ov = 0.0
         in_sass = 0
-        for p, cnt in zip(uniq_list, cnt_list):
+        for p, cnt in zip(uniq_list[lo_i:], cnt_list[lo_i:]):
             off = p - base
-            if off < 0:
-                continue
-            if cup_set and off in cup_set:
+            if cup_set and off <= cup_max and off in cup_set:
                 c_hits += 1
-                pf = pma_pc_frac[p]
+                pf = cnt * inv_win
                 cf = cup_pc_frac[off]
                 c_pc_ov += pf if pf < cf else cf
             if sass_offsets is not None and off <= max_sass and off in sass_offsets:
@@ -472,12 +481,13 @@ def _calibrate_pc_base(
             max_c_hits = c_hits
 
         c_st_ov = 0.0
-        if cup_st_frac and pma_stall_frac and c_hits > 0:
-            for (p, sname), pf in pma_stall_frac.items():
+        if cup_st_frac and pma_stall_cnt and c_hits > 0 and inv_win > 0.0:
+            for (p, sname), c in pma_stall_cnt.items():
                 off = p - base
-                if off >= 0:
+                if 0 <= off <= cup_max:
                     cf = cup_st_frac.get((off, sname))
                     if cf is not None:
+                        pf = c * inv_win
                         c_st_ov += pf if pf < cf else cf
 
         s_anch = 0.0
@@ -492,23 +502,44 @@ def _calibrate_pc_base(
                         matched_anch += cnt
             s_anch = matched_anch / anchor_tot
 
+        c_hit_frac = (c_hits / n_cup) if n_cup > 0 else 0.0
         in_sass_frac = (in_sass / total_samples) if sass_offsets else 0.0
         aligned = 1 if (base & 0x7F) == 0 else 0
-        scored.append((base, c_hits, c_st_ov, c_pc_ov, s_anch, in_sass_frac, aligned, in_range))
+        scored.append((base, c_hits, c_hit_frac, c_st_ov, c_pc_ov, s_anch, in_sass_frac, aligned, in_range))
 
     if not scored:
         return pc_min
 
-    # When CUPTI has a rich multi-PC match (>= 3 matched offsets), combine stall+PC overlap with SASS anchors;
-    # otherwise SASS stall anchors lead (when present), followed by CUPTI hits, in-SASS coverage, and 128 B alignment.
-    if max_c_hits >= 3:
+    # Disqualify shifted bases that push a large fraction of samples outside [0, max_sass]
+    # (e.g. truncated ELF st_size causing a hot inner-loop PC to alias onto a prefix CUPTI offset).
+    if sass_offsets:
+        max_in_sass = max(x[6] for x in scored)
+        if max_in_sass >= 0.80:
+            floor = max_in_sass - 0.10
+            filtered = [x for x in scored if x[6] >= floor]
+            if filtered:
+                scored = filtered
+                max_c_hits = max(x[1] for x in scored)
+
+    if cupti_truncated and max_c_hits >= 3:
         best = max(
             scored,
             key=lambda x: (
-                round(x[2] * 1000) + round(x[3] * 1000) + round(x[4] * 250) + round(x[5] * 200),
+                round(x[6] * 1500) + round(x[5] * 1000) + round(x[2] * 800) + round(x[3] * 500) + round(x[4] * 500),
                 x[1],
-                x[6],
                 x[7],
+                x[8],
+                x[0],
+            ),
+        )
+    elif max_c_hits >= 3:
+        best = max(
+            scored,
+            key=lambda x: (
+                round(x[6] * 1500) + round(x[3] * 1000) + round(x[4] * 1000) + round(x[2] * 500) + round(x[5] * 500),
+                x[1],
+                x[7],
+                x[8],
                 x[0],
             ),
         )
@@ -516,12 +547,12 @@ def _calibrate_pc_base(
         best = max(
             scored,
             key=lambda x: (
-                round(x[4] * 1000),
-                x[1],
-                round(x[3] * 1000),
                 round(x[5] * 1000),
-                x[6],
+                x[1],
+                round(x[4] * 1000),
+                round(x[6] * 1000),
                 x[7],
+                x[8],
                 x[0],
             ),
         )
