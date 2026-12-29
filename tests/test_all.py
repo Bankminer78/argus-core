@@ -391,6 +391,63 @@ def test_dynamic_manifest_floors_op_marks_and_strict_json() -> None:
         ]
 
 
+def test_issue18_info_units_metric_and_pc_agg() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        base = 0x7F0000100000
+        # Test split-across-packets (12 + 15 = 27 bytes = 3 records) AND align=1 partial drop on another unit
+        r0 = _enc_sm100(base + 0x40, 8, 5, 1)
+        r1 = _enc_sm100(base + 0x40, 8, 5, 1)
+        r2 = _enc_sm100(base + 0x80, 17, 5, 0)
+        blob = r0 + r1 + r2  # 27 bytes
+        pkts = (
+            _make_pma_pkt(1064, blob[:12], align=1)
+            + _make_pma_pkt(1064, blob[12:], align=0)
+            + _make_pma_pkt(1110, b"\xaa\xbb\xcc\xdd", align=0)  # 4 garbage bytes
+            + _make_pma_pkt(1110, r2, align=1)  # align=1 resets partial buffer -> clean r2
+        )
+        (p / "cap_pma.bin").write_bytes(pkts)
+        (p / "cap_pc_r0.csv").write_text("pc_offset,reason,samples,crc,func\n64,long_scoreboard,2,1,kmin\n128,selected,2,1,kmin\n")
+        (p / "sass.txt").write_text("code for sm_100a\nFunction : kmin\n/*0040*/ UTMALDG R0 ; /* 0x1 */\n/*0080*/ EXIT ; /* 0x2 */\n")
+
+        # Also add ARGUS_U1 for Run.info() & Run.units(metric) tests
+        buf = bytearray(b"ARGUSU1\x00")
+        buf += struct.pack("<II", 1, 1)
+        m = b"sm__cycles_elapsed.sum"
+        buf += struct.pack("<QHHHHd", 0x123, 2, 4, 2, len(m), 2.0) + m + np.array([0, 2], dtype=np.uint16).tobytes()
+        buf += np.array([1000], dtype=np.uint64).tobytes() + np.array([2000], dtype=np.uint64).tobytes()
+        buf += struct.pack("<QQ", 2, 300) + np.array([100, 200], dtype=np.uint64).tobytes()
+        (p / "cap_units_r0.bin").write_bytes(bytes(buf))
+
+        r = argus.open(p, tag="cap")
+        assert r.info() == r.meta()
+        # Run.units(metric) symmetry + backward compatibility
+        c = r.units("sm__cycles_elapsed.sum")
+        assert c.metric == "sm__cycles_elapsed.sum" and float(c.values.sum()) == 600.0
+        assert r.units(0)["sm__cycles_elapsed.sum"].values.tolist() == c.values.tolist()
+        assert r.units(range_idx=0)["sm__cycles_elapsed.sum"].values.tolist() == c.values.tolist()
+        assert r.units(0, metric="sm__cycles_elapsed.sum").values.tolist() == c.values.tolist()
+
+        # Verify pc_agg matches pc totals & does NOT load raw pc table
+        agg_rows = r.sql(
+            "SELECT p.pc_offset, p.stall, s.op, SUM(p.samples) AS n "
+            "FROM pc_agg p LEFT JOIN sass s ON p.func=s.func AND p.pc_offset=s.pc_offset "
+            "GROUP BY p.pc_offset, p.stall ORDER BY p.pc_offset"
+        )
+        assert "pc_agg" in r._loaded_tables and "pc" not in r._loaded_tables
+        assert agg_rows == [
+            {"pc_offset": 0x40, "stall": "long_scoreboard", "op": "UTMALDG", "n": 2},
+            {"pc_offset": 0x80, "stall": "selected", "op": "EXIT", "n": 2},
+        ]
+        # Verify raw pc table matches pc_agg identically
+        raw_rows = r.sql(
+            "SELECT p.pc_offset, p.stall, s.op, COUNT(*) AS n "
+            "FROM pc p LEFT JOIN sass s ON p.func=s.func AND p.pc_offset=s.pc_offset "
+            "GROUP BY p.pc_offset, p.stall ORDER BY p.pc_offset"
+        )
+        assert raw_rows == agg_rows
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -404,4 +461,5 @@ if __name__ == "__main__":
     test_filter_sass_by_kernel()
     test_auto_preserves_env_and_python_dash_c()
     test_dynamic_manifest_floors_op_marks_and_strict_json()
+    test_issue18_info_units_metric_and_pc_agg()
     print("ALL argus-core unit tests PASSED!")

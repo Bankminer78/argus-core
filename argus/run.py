@@ -76,6 +76,7 @@ class Run:
             cand = lf[0].name.replace("_launches.jsonl", "") if lf else (pf[0].name.replace("_pma.bin", "") if pf else "cap")
             self.tag = cand
         self._pc_cache: tuple[np.ndarray, dict, dict[int, str]] | None = None
+        self._units_cache: dict[Path, UnitSeries] = {}
         self._db: sqlite3.Connection | None = None
         self._loaded_tables: set[str] = set()
 
@@ -122,8 +123,19 @@ class Run:
             raise FileNotFoundError(f"No samples CSV for range {range_idx} in {self.dir}")
         return _read_samples_csv(files[0])
 
-    def units(self, range_idx: int | None = None) -> UnitSeries | None:
-        """Return UnitSight per-unit counter tensors (SM, SMSP, L1TEX, L2 slice, DRAM channel)."""
+    def units(self, range_idx: int | str | None = None, *, metric: str | None = None) -> Any:
+        """Return UnitSight per-unit counter tensors (UnitSeries), or a single UnitCounter if given a metric name.
+
+        Examples:
+            run.units()                          -> UnitSeries for first range
+            run.units(0) / run.units(range_idx=0)-> UnitSeries for range 0
+            run.units("sm__cycles_elapsed.sum")  -> UnitCounter for that metric
+            run.units(0, metric="dram__bytes_read.sum") -> UnitCounter for range 0
+        """
+        if isinstance(range_idx, str):
+            metric = range_idx
+            range_idx = None
+        series: UnitSeries | None = None
         ufiles = sorted(self.dir.glob(f"{self.tag}_units_r*.bin"))
         if ufiles:
             target = ufiles[0]
@@ -132,13 +144,25 @@ class Run:
                 if not matches:
                     raise FileNotFoundError(f"No units file for range {range_idx}")
                 target = matches[0]
-            return decode_units_bin(target)
-        # Fallback: raw cdi_init/cdi_post pair
-        inits = sorted(self.dir.glob(f"{self.tag}_cdi_init_r*.bin"))
-        posts = sorted(self.dir.glob(f"{self.tag}_cdi_post_r*.bin"))
-        if inits and posts:
-            return decode_lopdata_xor(inits[0], posts[0])
-        return None
+            series = self._units_cache.get(target)
+            if series is None:
+                series = decode_units_bin(target)
+                self._units_cache[target] = series
+        else:
+            # Fallback: raw cdi_init/cdi_post pair
+            inits = sorted(self.dir.glob(f"{self.tag}_cdi_init_r*.bin"))
+            posts = sorted(self.dir.glob(f"{self.tag}_cdi_post_r*.bin"))
+            if inits and posts:
+                target = posts[0]
+                series = self._units_cache.get(target)
+                if series is None:
+                    series = decode_lopdata_xor(inits[0], posts[0])
+                    self._units_cache[target] = series
+        if metric is not None:
+            if series is None:
+                raise KeyError(f"No units data available in {self.dir} for metric {metric!r}")
+            return series[metric]
+        return series
 
     def sass(self) -> list[dict[str, Any]]:
         p = self.dir / "sass.txt"
@@ -201,6 +225,25 @@ class Run:
             "has_manifest": (self.dir / "manifest.json").exists(),
         }
 
+    def info(self) -> dict[str, Any]:
+        """Alias for `meta()`, symmetric with the `argus info <dir>` CLI command."""
+        return self.meta()
+
+    def _pc_off_to_fn(self) -> tuple[dict[int, str], str]:
+        off_to_fn: dict[int, str] = {}
+        for cf in sorted(self.dir.glob(f"{self.tag}_pc_r*.csv")):
+            with cf.open(newline="") as f:
+                for row in csv.DictReader(f):
+                    fn = row.get("func", "")
+                    if fn and fn != "?":
+                        off_to_fn.setdefault(int(row["pc_offset"]), fn)
+        def_fn = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+        if not def_fn:
+            uniq = set(off_to_fn.values())
+            if len(uniq) == 1:
+                def_fn = next(iter(uniq))
+        return off_to_fn, def_fn
+
     def _is_dual_die(self, u: UnitSeries | None) -> bool:
         if self.topology().get("dies", 1) == 2:
             return True
@@ -237,14 +280,8 @@ class Run:
         elif name == "pc":
             pc = self.pc()
             km = self.stall_keymap()
-            off_to_fn: dict[int, str] = {}
-            for cf in sorted(self.dir.glob(f"{self.tag}_pc_r*.csv")):
-                with cf.open(newline="") as f:
-                    for row in csv.DictReader(f):
-                        fn = row.get("func", "")
-                        if fn and fn != "?":
-                            off_to_fn.setdefault(int(row["pc_offset"]), fn)
-            def_fn = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+            off_to_fn, def_fn = self._pc_off_to_fn()
+            uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
             con.execute(
                 "CREATE TABLE pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, "
                 "pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT)"
@@ -253,16 +290,76 @@ class Run:
                 sk_list = pc["stall_key"].tolist()
                 off_list = pc["pc_offset"].tolist()
                 stalls = [km.get(k, f"k{k}") for k in sk_list]
-                funcs = [off_to_fn.get(o, def_fn) for o in off_list]
-                con.executemany(
-                    "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    zip(
-                        pc["sm_id"].tolist(), pc["slot"].tolist(), pc["die"].tolist(), pc["unit"].tolist(),
-                        pc["gpc"].tolist(), pc["tpc"].tolist(), pc["seq"].tolist(), pc["pkt_idx"].tolist(),
-                        pc["pc"].tolist(), off_list, pc["warp"].tolist(), pc["smsp"].tolist(),
-                        sk_list, stalls, pc["not_issued"].tolist(), funcs,
-                    ),
-                )
+                if not off_to_fn or (len(uniq_fns) == 1):
+                    single_fn = next(iter(uniq_fns), def_fn)
+                    funcs: Any = itertools.repeat(single_fn)
+                else:
+                    funcs = [off_to_fn.get(o, def_fn) for o in off_list]
+                with con:
+                    con.executemany(
+                        "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        zip(
+                            pc["sm_id"].tolist(), pc["slot"].tolist(), pc["die"].tolist(), pc["unit"].tolist(),
+                            pc["gpc"].tolist(), pc["tpc"].tolist(), pc["seq"].tolist(), pc["pkt_idx"].tolist(),
+                            pc["pc"].tolist(), off_list, pc["warp"].tolist(), pc["smsp"].tolist(),
+                            sk_list, stalls, pc["not_issued"].tolist(), funcs,
+                        ),
+                    )
+            con.execute("CREATE INDEX idx_pc_func_off ON pc(func, pc_offset)")
+        elif name == "pc_agg":
+            pc = self.pc()
+            km = self.stall_keymap()
+            off_to_fn, def_fn = self._pc_off_to_fn()
+            con.execute(
+                "CREATE TABLE pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, "
+                "pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT)"
+            )
+            if len(pc):
+                sm_a = pc["sm_id"]
+                off_a = pc["pc_offset"]
+                wp_a = pc["warp"]
+                sk_a = pc["stall_key"]
+                ni_a = pc["not_issued"]
+                if int(off_a.min()) >= 0 and int(off_a.max()) < (1 << 40) and int(sm_a.min()) >= 0 and int(sm_a.max()) < 1024:
+                    keys = (
+                        (off_a.astype(np.uint64) << np.uint64(23))
+                        | (sm_a.astype(np.uint64) << np.uint64(13))
+                        | (wp_a.astype(np.uint64) << np.uint64(7))
+                        | (sk_a.astype(np.uint64) << np.uint64(1))
+                        | ni_a.astype(np.uint64)
+                    )
+                    _, first_idx, counts = np.unique(keys, return_index=True, return_counts=True)
+                else:
+                    key_dt = np.dtype([
+                        ("sm_id", np.int16), ("warp", np.uint8), ("pc_offset", np.int64),
+                        ("stall_key", np.uint8), ("not_issued", np.uint8),
+                    ])
+                    karr = np.empty(len(pc), dtype=key_dt)
+                    karr["sm_id"] = sm_a
+                    karr["warp"] = wp_a
+                    karr["pc_offset"] = off_a
+                    karr["stall_key"] = sk_a
+                    karr["not_issued"] = ni_a
+                    _, first_idx, counts = np.unique(karr, return_index=True, return_counts=True)
+                u_pc = pc[first_idx]
+                u_sk = u_pc["stall_key"].tolist()
+                u_off = u_pc["pc_offset"].tolist()
+                u_stalls = [km.get(k, f"k{k}") for k in u_sk]
+                uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
+                if not off_to_fn or (len(uniq_fns) == 1):
+                    u_funcs: Any = itertools.repeat(next(iter(uniq_fns), def_fn))
+                else:
+                    u_funcs = [off_to_fn.get(o, def_fn) for o in u_off]
+                with con:
+                    con.executemany(
+                        "INSERT INTO pc_agg VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        zip(
+                            u_pc["sm_id"].tolist(), u_pc["slot"].tolist(), u_pc["die"].tolist(),
+                            u_pc["warp"].tolist(), u_funcs, u_off, u_sk, u_stalls,
+                            u_pc["not_issued"].tolist(), counts.tolist(),
+                        ),
+                    )
+            con.execute("CREATE INDEX idx_pc_agg_func_off ON pc_agg(func, pc_offset)")
         elif name == "samples":
             s = self.samples()
             if s:
@@ -316,6 +413,8 @@ class Run:
             con.execute("CREATE TABLE sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
             con.executemany("INSERT INTO sass VALUES (?,?,?,?,?)",
                             [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"]) for r in self.sass()])
+            con.execute("CREATE INDEX idx_sass_func_off ON sass(func, pc_offset)")
+            con.execute("CREATE INDEX idx_sass_off ON sass(pc_offset)")
         elif name == "op_marks":
             con.execute("CREATE TABLE op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)")
             marks = self.op_marks()
@@ -407,7 +506,7 @@ class Run:
         if out_rows:
             con.executemany(f"INSERT INTO {table} VALUES ({ph})", out_rows)
 
-    _ALL_TABLES = ("launches", "pc", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors")
+    _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors")
 
     def _build_db(self, tables: set[str] | None = None) -> sqlite3.Connection:
         if self._db is None:

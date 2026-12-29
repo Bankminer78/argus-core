@@ -54,22 +54,22 @@ ARGUS_MODE=pm ARGUS_OUT=./cap python3 -c "import argus.auto; ..."
 import argus
 
 run = argus.open("./cap_pm")
-run.meta()                      # chip, launches, floorsweep, streams
+run.info()                      # chip, launches, floorsweep, streams (alias for run.meta())
 pc = run.pc()                   # structured numpy array: sm_id, gpc, tpc, warp, seq, pc_offset, stall_key, not_issued
 s  = run.samples()              # exact int64 t_start_ns / t_end_ns + CUPTI metrics
-u  = run.units()                # UnitSeries (dict-like): u["dram__bytes_read.sum"].values -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 hardware counts!
+u  = run.units()                # UnitSeries (dict-like): run.units("dram__bytes_read.sum").values -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 hardware counts!
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
-# Arbitrary SQL over pc, samples, units, units_meta, sass, launches (+ ops, tensors if --manifest supplied)
+# Arbitrary SQL over pc_agg (fast pre-aggregated PC table), pc, samples, units, units_meta, sass, launches (+ ops, tensors, floors if --manifest supplied)
 run.sql("SELECT unit_idx, SUM(val) AS cycles FROM units WHERE metric LIKE '%cycles_active%' GROUP BY unit_idx ORDER BY cycles DESC LIMIT 10")
-run.sql("SELECT warp, stall, COUNT(*) n FROM pc GROUP BY warp, stall ORDER BY n DESC LIMIT 10")
+run.sql("SELECT p.pc_offset, p.stall, s.op, SUM(p.samples) n FROM pc_agg p LEFT JOIN sass s ON p.func=s.func AND p.pc_offset=s.pc_offset GROUP BY p.pc_offset, p.stall ORDER BY n DESC LIMIT 10")
 ```
 
 ### Optional Compiler Manifest (`--manifest plan.json`) & Device Op-Marks (`--op-marks`)
 
 Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, name, kind, t_start_ns, t_end_ns, pc_start, pc_end` + **any extra scalar compiler columns** such as `M, N, K, flops, n_mma`), `tensors` (`name, addr, size_bytes, role` + extra scalar columns), and `floors` (1-row table of compiler byte/cycle floors such as `d_star_dag_bytes, l2_star_dag_bytes, persist_arena_bytes`). For single-launch persistent megakernels, emit 32-byte `ArgusOpMark` records with `argus_mark_op(ring, idx, op_id)` from `native/argus_pm.cuh` and pass `--op-marks marks.bin` to expose `op_marks(sm_id, op_id, t_ns, pm0, pm1, pm2, pm3)` directly in SQL.
 
-> **Note on timing under CUPTI Range/PM:** CUPTI serializes counter readback before post-launch `cudaEventRecord`, which inflates in-process `cudaEventElapsedTime`; use `launches.wall_us` or `samples.t_start_ns`/`t_end_ns` for launch duration.
+> **Note on timing under CUPTI Range/PM:** Synchronous CUPTI range/LOPDATA counter teardown runs inside the launch callback before post-launch `cudaEventRecord` completes, which can inflate in-app `cudaEventElapsedTime` by hundreds of milliseconds (e.g., `600-1500 ms` on a `1 ms` kernel). Always read `launches.wall_us` or `samples.t_start_ns`/`t_end_ns` for launch duration during active profiling.
 
 ---
 

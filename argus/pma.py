@@ -161,53 +161,94 @@ def infer_topology(units: np.ndarray, arch: str = "auto") -> dict:
 
 
 def _extract_9b_records(pkts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Reassemble 9-byte records per physical SM unit, resyncing on ALIGN headers."""
+    """Reassemble 9-byte records per physical SM unit, resyncing on ALIGN headers (vectorized)."""
     hdr = pkts[:, 4:8].copy().view(np.uint32).ravel()
     nbytes = (hdr & 0x1F).astype(np.int32)
     units = (((hdr >> 8) & 0xFF) | (((hdr >> 25) & 0x7) << 8)).astype(np.uint16)
     align = ((hdr >> 28) & 1).astype(np.uint8)
     valid = (nbytes > 0) & (nbytes <= 28)
     idxs = np.flatnonzero(valid)
+    if len(idxs) == 0:
+        return (np.empty((0, 9), np.uint8), np.empty(0, np.uint16),
+                np.empty(0, np.int32), np.empty(0, np.int32))
 
-    # Concatenate payload bytes per unit, preserving packet indices and per-SM sequence order
-    by_unit: dict[int, list[tuple[int, int, bytes]]] = collections.defaultdict(list)
-    for pi in idxs:
-        nb = int(nbytes[pi])
-        u = int(units[pi])
-        p = pkts[pi]
-        pay = bytes(p[0:4]) + bytes(p[8:32])
-        by_unit[u].append((int(pi), int(align[pi]), pay[:nb]))
+    v_pkts = pkts[idxs]
+    v_nb = nbytes[idxs]
+    v_u = units[idxs]
+    v_al = align[idxs]
+    v_pay = np.empty((len(idxs), 28), dtype=np.uint8)
+    v_pay[:, :4] = v_pkts[:, :4]
+    v_pay[:, 4:] = v_pkts[:, 8:32]
 
+    order = np.argsort(v_u, kind="stable")
+    s_u = v_u[order]
+    s_nb = v_nb[order]
+    s_al = v_al[order]
+    s_pi = idxs[order].astype(np.int32)
+    s_pay = v_pay[order]
+
+    splits = np.flatnonzero(np.diff(s_u)) + 1
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [len(s_u)]))
+
+    col_idx = np.arange(28, dtype=np.int32)[None, :]
     rec_chunks: list[np.ndarray] = []
     unit_chunks: list[np.ndarray] = []
     seq_chunks: list[np.ndarray] = []
     pkt_chunks: list[np.ndarray] = []
 
-    for u, items in sorted(by_unit.items()):
-        buf = bytearray()
-        pkt_of_byte: list[int] = []
-        unit_recs = bytearray()
-        unit_pkts: list[int] = []
-        for pi, al, pay in items:
-            if al and (len(buf) % 9) != 0:
-                buf.clear()
-                pkt_of_byte.clear()
-            buf.extend(pay)
-            pkt_of_byte.extend([pi] * len(pay))
-            n_full = len(buf) // 9
-            if n_full:
-                take = n_full * 9
-                unit_recs.extend(buf[:take])
-                for r in range(n_full):
-                    unit_pkts.append(pkt_of_byte[r * 9])
-                del buf[:take]
-                del pkt_of_byte[:take]
-        n = len(unit_pkts)
-        if n:
-            rec_chunks.append(np.frombuffer(unit_recs, dtype=np.uint8).reshape(n, 9))
+    for st, en in zip(starts.tolist(), ends.tolist()):
+        u = int(s_u[st])
+        u_nb = s_nb[st:en]
+        u_al = s_al[st:en]
+        u_pi = s_pi[st:en]
+        u_pay = s_pay[st:en]
+
+        cum = np.cumsum(u_nb, dtype=np.int64)
+        prev_rem = (cum - u_nb) % 9
+        if not np.any((u_al == 1) & (prev_rem != 0)):
+            if bool(np.all(u_nb == 27)):
+                n = len(u_nb) * 3
+                recs = u_pay[:, :27].reshape(n, 9)
+                upkt = np.repeat(u_pi, 3)
+            else:
+                flat = u_pay[col_idx < u_nb[:, None]]
+                n = len(flat) // 9
+                if n == 0:
+                    continue
+                recs = flat[: n * 9].reshape(n, 9)
+                upkt = u_pi[np.searchsorted(cum, np.arange(n, dtype=np.int64) * 9, side="right")]
+            rec_chunks.append(recs)
             unit_chunks.append(np.full(n, u, dtype=np.uint16))
             seq_chunks.append(np.arange(n, dtype=np.int32))
-            pkt_chunks.append(np.asarray(unit_pkts, dtype=np.int32))
+            pkt_chunks.append(upkt.astype(np.int32, copy=False))
+        else:
+            buf = bytearray()
+            pkt_of_byte: list[int] = []
+            unit_recs = bytearray()
+            unit_pkts: list[int] = []
+            for j in range(len(u_nb)):
+                nb = int(u_nb[j])
+                pi = int(u_pi[j])
+                if int(u_al[j]) and (len(buf) % 9) != 0:
+                    buf.clear()
+                    pkt_of_byte.clear()
+                buf.extend(u_pay[j, :nb].tobytes())
+                pkt_of_byte.extend([pi] * nb)
+                n_full = len(buf) // 9
+                if n_full:
+                    take = n_full * 9
+                    unit_recs.extend(buf[:take])
+                    for r in range(n_full):
+                        unit_pkts.append(pkt_of_byte[r * 9])
+                    del buf[:take]
+                    del pkt_of_byte[:take]
+            n = len(unit_pkts)
+            if n:
+                rec_chunks.append(np.frombuffer(unit_recs, dtype=np.uint8).reshape(n, 9))
+                unit_chunks.append(np.full(n, u, dtype=np.uint16))
+                seq_chunks.append(np.arange(n, dtype=np.int32))
+                pkt_chunks.append(np.asarray(unit_pkts, dtype=np.int32))
 
     if not rec_chunks:
         return (np.empty((0, 9), np.uint8), np.empty(0, np.uint16),
@@ -233,10 +274,11 @@ def _calibrate_pc_base(pcs: np.ndarray, cupti_counts: dict[int, int]) -> int:
     """
     if len(pcs) == 0 or not cupti_counts:
         return int(pcs.min()) if len(pcs) else 0
-    uniq_pcs = np.unique(pcs)
+    uniq_pcs, counts = np.unique(pcs, return_counts=True)
     pc_min = int(uniq_pcs[0])
     # Pair both hottest AND lowest raw PCs with hottest AND lowest CUPTI offsets so prologue-only CSVs align cleanly
-    raw_cands = list(dict.fromkeys([int(p) for p, _ in collections.Counter(pcs.tolist()).most_common(8)] + [int(p) for p in uniq_pcs[:8]]))
+    top_idx = np.argsort(counts)[::-1][:8]
+    raw_cands = list(dict.fromkeys([int(uniq_pcs[i]) for i in top_idx] + [int(p) for p in uniq_pcs[:8]]))
     cup_cands = list(dict.fromkeys([c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:8]] + sorted(cupti_counts.keys())[:8]))
     cup_set = set(cupti_counts.keys())
     best_base, best_score = pc_min, (-1, -1)
@@ -306,12 +348,25 @@ def decode_pma(pma_path: str | Path, arch: str = "auto",
     u2slot = topo["unit_to_slot"]
     u2die = topo["unit_to_die"]
     u2gt = topo["unit_to_gpc_tpc"]
-    out["sm_id"] = [u2sm[int(u)] for u in units]
-    out["slot"] = [u2slot[int(u)] for u in units]
-    out["die"] = [u2die[int(u)] for u in units]
+    lut_sz = int(units.max()) + 1
+    lut_sm = np.empty(lut_sz, dtype=np.int16)
+    lut_slot = np.empty(lut_sz, dtype=np.int16)
+    lut_die = np.empty(lut_sz, dtype=np.int8)
+    lut_gpc = np.empty(lut_sz, dtype=np.int16)
+    lut_tpc = np.empty(lut_sz, dtype=np.int16)
+    for u, sm in u2sm.items():
+        lut_sm[u] = sm
+        lut_slot[u] = u2slot[u]
+        lut_die[u] = u2die[u]
+        g, t = u2gt[u]
+        lut_gpc[u] = g
+        lut_tpc[u] = t
+    out["sm_id"] = lut_sm[units]
+    out["slot"] = lut_slot[units]
+    out["die"] = lut_die[units]
     out["unit"] = units
-    out["gpc"] = [u2gt[int(u)][0] for u in units]
-    out["tpc"] = [u2gt[int(u)][1] for u in units]
+    out["gpc"] = lut_gpc[units]
+    out["tpc"] = lut_tpc[units]
     out["seq"] = seqs
     out["pkt_idx"] = pkt_idxs
     out["pc"] = pc
