@@ -1258,6 +1258,62 @@ def test_issues_33_34_multi_range_floors_and_lazy_pc_agg():
         assert cnt == 14 and "pc" in r2._loaded_tables and r2._pc_cache is not None
 
 
+def test_issue35_multicast_l2_star_guard_and_nvhbi_peer_l2():
+    """Issue #35: mc_mode>=1 avoids post-multicast XBAR fallback for l2_star_ratio + exposes nvhbi_peer_fill_est_bytes."""
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        # Case 1: @l2-miss capture (no lts__t_sectors_srcunit_tex_op_read.sum) with mc_mode=1
+        p = Path(td) / "mc_l2miss"
+        p.mkdir()
+        _write_u1(p / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [2000, 2000]),  # 128000 B (post-mc 1.333x)
+            ("lts__t_sectors_srcunit_tex_op_read_lookup_miss.sum", 2, 2, 1.0, [0, 1], [3000, 3000]),  # 192000 B
+            ("lts__d_sectors_fill_device.sum", 2, 2, 1.0, [0, 1], [600, 600]),  # 38400 B -> peer fill = 153600 B
+            ("dram__bytes_read.sum", 2, 2, 32.0, [0, 1], [600, 600]),  # 38400 B
+        ])
+        (p / "manifest.json").write_text(json.dumps({
+            "floors": {"d_star_bytes": 36000, "l2_star_bytes": 96000, "mc_mode": 1}
+        }))
+        r = argus.open(p, tag="cap")
+        f = r.floors()
+        assert f["l2_star_ratio"] is None and f["l2_star_metric"] is None
+        assert abs(f["xbar_read_ratio"] - (128000.0 / 96000.0)) < 1e-9
+        assert f["l2_miss_bytes"]["nvhbi_peer_fill_est_bytes"] == (192000.0 - 38400.0)
+        # Multi-range avg preserves l2_star_ratio=None and aggregates nvhbi_peer_fill_est_bytes
+        favg = r.floors("avg")
+        assert favg["l2_star_ratio"] is None and favg["l2_miss_bytes"]["nvhbi_peer_fill_est_bytes"] == 153600.0
+
+        # Case 2: Default range capture (WITH lts__t_sectors_srcunit_tex_op_read.sum) with mc_mode=1 uses pre-multicast LTS
+        p2 = Path(td) / "mc_default"
+        p2.mkdir()
+        _write_u1(p2 / "cap_units_r0.bin", 100, 200, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1000, 1000]),
+            ("l1tex__m_xbar2l1tex_read_bytes.sum", 2, 2, 32.0, [0, 1], [2000, 2000]),  # 128000 B (1.333x)
+            ("lts__t_sectors_srcunit_tex_op_read.sum", 2, 2, 1.0, [0, 1], [1425, 1425]),  # 91200 B (0.95x)
+            ("dram__bytes_read.sum", 2, 2, 32.0, [0, 1], [600, 600]),
+        ])
+        (p2 / "manifest.json").write_text(json.dumps({
+            "floors": {"d_star_bytes": 36000, "l2_star_bytes": 96000, "mc_mode": 1}
+        }))
+        f2 = argus.open(p2, tag="cap").floors()
+        assert abs(f2["l2_star_ratio"] - (91200.0 / 96000.0)) < 1e-9
+        assert f2["l2_star_metric"] == "lts__t_sectors_srcunit_tex_op_read.sum"
+        assert abs(f2["xbar_read_ratio"] - (128000.0 / 96000.0)) < 1e-9
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1281,4 +1337,5 @@ if __name__ == "__main__":
     test_issue31_dropped_metrics_surfacing_and_strict_mode()
     test_issue32_l2_presets_and_run_floors()
     test_issues_33_34_multi_range_floors_and_lazy_pc_agg()
+    test_issue35_multicast_l2_star_guard_and_nvhbi_peer_l2()
     print("ALL argus-core unit tests PASSED!")

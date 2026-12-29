@@ -540,6 +540,8 @@ class Run:
                 vals = [r[k] for r in rows if k in r and isinstance(r[k], (int, float)) and not isinstance(r[k], bool)]
                 if vals:
                     agg_out[k] = float(agg_fn(vals))
+                elif all(k in r and r[k] is None for r in rows):
+                    agg_out[k] = None
             for nested in ("l2_miss_bytes", "l2_hit_bytes"):
                 sub_dicts = [r[nested] for r in rows if isinstance(r.get(nested), dict)]
                 if sub_dicts:
@@ -691,6 +693,8 @@ class Run:
             ("dram_fill_device", "lts__d_sectors_fill_device.sum"),
         )
         miss_bytes = {k: v * 32.0 for k, m in miss_map if (v := _total(m)) is not None}
+        if "tex_op_read_total" in miss_bytes and "dram_fill_device" in miss_bytes:
+            miss_bytes["nvhbi_peer_fill_est_bytes"] = max(0.0, miss_bytes["tex_op_read_total"] - miss_bytes["dram_fill_device"])
         if miss_bytes:
             out["l2_miss_bytes"] = miss_bytes
 
@@ -706,7 +710,8 @@ class Run:
         if hit_bytes:
             out["l2_hit_bytes"] = hit_bytes
 
-        raw_f = self.manifest().get("floors")
+        man = self.manifest()
+        raw_f = man.get("floors")
         mf: dict[str, Any] = {}
         if isinstance(raw_f, dict):
             mf = raw_f
@@ -732,6 +737,11 @@ class Run:
             d_star = _pick_pos(("d_star_bytes", "d_star_dag_bytes", "dram_read_floor_bytes", "dram_floor_bytes", "d_star"))
             l2_star = _pick_pos(("l2_star_bytes", "l2_star_dag_bytes", "l2_read_floor_bytes", "l2_floor_bytes", "l2_star"))
             xbar_star = _pick_pos(("xbar_star_bytes", "xbar_read_floor_bytes", "l1tex_read_floor_bytes"))
+            mc_raw = mf.get("mc_mode", man.get("mc_mode", 0))
+            is_multicast = (
+                (isinstance(mc_raw, (int, float)) and not isinstance(mc_raw, bool) and mc_raw >= 1)
+                or bool(mf.get("multicast"))
+            )
 
             if d_star is not None:
                 out["d_star_bytes"] = d_star
@@ -747,7 +757,14 @@ class Run:
                     out["xbar_read_ratio"] = xbar_rd / l2_star
                 if l2_rd is not None:
                     out["lts_read_ratio"] = l2_rd / l2_star
-                if xbar_star is not None and l2_rd is not None:
+                if is_multicast:
+                    if l2_rd is not None:
+                        out["l2_star_ratio"] = l2_rd / l2_star
+                        out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
+                    else:
+                        out["l2_star_ratio"] = None
+                        out["l2_star_metric"] = None
+                elif xbar_star is not None and l2_rd is not None:
                     out["l2_star_ratio"] = l2_rd / l2_star
                     out["l2_star_metric"] = "lts__t_sectors_srcunit_tex_op_read.sum"
                 elif xbar_rd is not None:
