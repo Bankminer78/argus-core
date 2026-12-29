@@ -3,8 +3,10 @@ from __future__ import annotations
 import csv
 import itertools
 import json
+import math
 import re
 import sqlite3
+import struct
 from pathlib import Path
 from typing import Any
 import numpy as np
@@ -146,6 +148,35 @@ class Run:
         p = self.dir / "manifest.json"
         return json.loads(p.read_text()) if p.exists() else {}
 
+    def op_marks(self) -> list[dict[str, int]]:
+        """Load device-side ArgusOpMark records from op_marks.bin (32 B struct), op_marks.csv, or manifest['op_marks']."""
+        rows: list[dict[str, int]] = []
+        for cand in (self.dir / "op_marks.bin", self.dir / f"{self.tag}_op_marks.bin"):
+            if cand.exists():
+                buf = cand.read_bytes()
+                n = len(buf) // 32
+                for i in range(n):
+                    sm_id, op_id, t_ns, pm0, pm1, pm2, pm3 = struct.unpack_from("<IIQIIII", buf, i * 32)
+                    rows.append({"sm_id": sm_id, "op_id": op_id, "t_ns": t_ns, "pm0": pm0, "pm1": pm1, "pm2": pm2, "pm3": pm3})
+                return rows
+        for cand in (self.dir / "op_marks.csv", self.dir / f"{self.tag}_op_marks.csv"):
+            if cand.exists():
+                with cand.open(newline="") as f:
+                    for r in csv.DictReader(f):
+                        rows.append({
+                            "sm_id": int(r.get("sm_id", 0)), "op_id": int(r.get("op_id", 0)),
+                            "t_ns": int(r.get("t_ns", 0)), "pm0": int(r.get("pm0", 0)),
+                            "pm1": int(r.get("pm1", 0)), "pm2": int(r.get("pm2", 0)), "pm3": int(r.get("pm3", 0)),
+                        })
+                return rows
+        for m in self.manifest().get("op_marks", []):
+            rows.append({
+                "sm_id": int(m.get("sm_id", 0)), "op_id": int(m.get("op_id", 0)),
+                "t_ns": int(m.get("t_ns", 0)), "pm0": int(m.get("pm0", 0)),
+                "pm1": int(m.get("pm1", 0)), "pm2": int(m.get("pm2", 0)), "pm3": int(m.get("pm3", 0)),
+            })
+        return rows
+
     def meta(self) -> dict[str, Any]:
         u = self.units()
         s = self.samples()
@@ -161,10 +192,12 @@ class Run:
             "sample_metrics": [k for k in s.keys() if k not in ("idx", "t_start_ns", "t_end_ns")],
             "unit_counters": [
                 {"metric": c.metric, "num_units": c.num_units, "max_recs": c.max_recs,
-                 "segments": int(c.values.shape[0]), "scale": c.scale, "exact": c.exact}
+                 "segments": int(c.raw_values.shape[0]),
+                 "scale": c.scale if math.isfinite(c.scale) else 1.0, "exact": c.exact}
                 for c in (u.counters if u else [])
             ],
             "sass_instructions": len(self.sass()),
+            "op_marks": len(self.op_marks()),
             "has_manifest": (self.dir / "manifest.json").exists(),
         }
 
@@ -283,26 +316,98 @@ class Run:
             con.execute("CREATE TABLE sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT)")
             con.executemany("INSERT INTO sass VALUES (?,?,?,?,?)",
                             [(r["func"], r["pc_offset"], r["op"], r["text"], r["hex"]) for r in self.sass()])
+        elif name == "op_marks":
+            con.execute("CREATE TABLE op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)")
+            marks = self.op_marks()
+            if marks:
+                con.executemany(
+                    "INSERT INTO op_marks VALUES (?,?,?,?,?,?,?)",
+                    [(m["sm_id"], m["op_id"], m["t_ns"], m["pm0"], m["pm1"], m["pm2"], m["pm3"]) for m in marks],
+                )
         elif name == "ops":
             man = self.manifest()
             if "ops" in man:
-                con.execute("CREATE TABLE ops(id TEXT, name TEXT, kind TEXT, t_start_ns INT, t_end_ns INT, pc_start INT, pc_end INT)")
-                con.executemany("INSERT INTO ops VALUES (?,?,?,?,?,?,?)", [
-                    (str(o.get("id", i)), o.get("name", ""), o.get("kind", ""),
-                     o.get("t_start_ns"), o.get("t_end_ns"), o.get("pc_start"), o.get("pc_end"))
-                    for i, o in enumerate(man["ops"])
-                ])
+                self._create_dynamic_table(
+                    con, "ops", man["ops"],
+                    base_cols=[("id", "TEXT"), ("name", "TEXT"), ("kind", "TEXT"),
+                               ("t_start_ns", "INT"), ("t_end_ns", "INT"), ("pc_start", "INT"), ("pc_end", "INT")],
+                    default_id=True,
+                )
         elif name == "tensors":
             man = self.manifest()
             if "tensors" in man:
-                con.execute("CREATE TABLE tensors(name TEXT, addr INT, size_bytes INT, role TEXT)")
-                con.executemany("INSERT INTO tensors VALUES (?,?,?,?)", [
-                    (t.get("name", ""), int(t.get("addr", 0), 0) if isinstance(t.get("addr"), str) else int(t.get("addr", 0)),
-                     int(t.get("size_bytes", 0)), t.get("role", ""))
-                    for t in man["tensors"]
-                ])
+                self._create_dynamic_table(
+                    con, "tensors", man["tensors"],
+                    base_cols=[("name", "TEXT"), ("addr", "INT"), ("size_bytes", "INT"), ("role", "TEXT")],
+                    hex_int_cols={"addr"},
+                )
+        elif name == "floors":
+            man = self.manifest()
+            if "floors" in man:
+                raw_f = man["floors"]
+                f_rows = [raw_f] if isinstance(raw_f, dict) else (list(raw_f) if isinstance(raw_f, list) else [])
+                self._create_dynamic_table(con, "floors", f_rows, base_cols=[])
 
-    _ALL_TABLES = ("launches", "pc", "samples", "units_meta", "units", "sass", "ops", "tensors")
+    @staticmethod
+    def _create_dynamic_table(con: sqlite3.Connection, table: str, rows: list[dict[str, Any]],
+                              base_cols: list[tuple[str, str]], *, default_id: bool = False,
+                              hex_int_cols: set[str] | None = None) -> None:
+        """Create a SQLite table preserving `base_cols` PLUS all extra scalar columns found in `rows`."""
+        cols: list[tuple[str, str]] = list(base_cols)
+        seen = {c for c, _ in cols}
+        extra_types: dict[str, str] = {}
+        extra_order: list[str] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            for k, v in r.items():
+                if k in seen or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(k)):
+                    continue
+                if isinstance(v, (dict, list)):
+                    continue
+                if k not in extra_types:
+                    extra_order.append(k)
+                    extra_types[k] = "INT" if isinstance(v, (bool, int)) else ("REAL" if isinstance(v, float) else "TEXT")
+                elif v is not None:
+                    cur = extra_types[k]
+                    if isinstance(v, float) and cur == "INT":
+                        extra_types[k] = "REAL"
+                    elif isinstance(v, str) and cur in ("INT", "REAL"):
+                        extra_types[k] = "TEXT"
+        for k in extra_order:
+            cols.append((k, extra_types[k]))
+        if not cols:
+            return
+        ddl = ", ".join(f'"{c}" {t}' for c, t in cols)
+        con.execute(f"CREATE TABLE {table}({ddl})")
+        ph = ",".join("?" * len(cols))
+        hcols = hex_int_cols or set()
+        out_rows = []
+        for idx, r in enumerate(rows):
+            if not isinstance(r, dict):
+                continue
+            vals = []
+            for c, t in cols:
+                v = r.get(c)
+                if v is None:
+                    if default_id and c == "id":
+                        v = str(idx)
+                    elif c in ("name", "kind", "role") and t == "TEXT":
+                        v = ""
+                    elif c in ("addr", "size_bytes") and t == "INT":
+                        v = 0
+                elif c in hcols and isinstance(v, str):
+                    v = int(v, 0)
+                elif t == "INT" and isinstance(v, bool):
+                    v = int(v)
+                elif t == "TEXT" and not isinstance(v, str):
+                    v = str(v)
+                vals.append(v)
+            out_rows.append(tuple(vals))
+        if out_rows:
+            con.executemany(f"INSERT INTO {table} VALUES ({ph})", out_rows)
+
+    _ALL_TABLES = ("launches", "pc", "samples", "units_meta", "units", "sass", "op_marks", "ops", "tensors", "floors")
 
     def _build_db(self, tables: set[str] | None = None) -> sqlite3.Connection:
         if self._db is None:

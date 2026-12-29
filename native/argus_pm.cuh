@@ -24,13 +24,24 @@ __device__ __forceinline__ uint32_t argus_pm() {
     return r;
 }
 
-// Optional 16-byte op-boundary marker record for slicing a persistent launch into ops.
-struct ArgusOpMark {
-    uint32_t op_id;
+// 32-byte aligned device-side op-boundary marker record for slicing a single persistent
+// launch into per-SM ops (joinable directly with 32 ns PM waveforms and PC samples via sm_id / t_ns).
+struct alignas(16) ArgusOpMark {
     uint32_t sm_id;
+    uint32_t op_id;
     uint64_t t_ns;
+    uint32_t pm0;
+    uint32_t pm1;
+    uint32_t pm2;
+    uint32_t pm3;
 };
 
 __device__ __forceinline__ void argus_mark_op(ArgusOpMark* ring, uint32_t idx, uint32_t op_id) {
-    ring[idx] = {op_id, argus_smid(), argus_globaltimer()};
+    ring[idx] = {argus_smid(), op_id, argus_globaltimer(),
+                 argus_pm<0>(), argus_pm<1>(), argus_pm<2>(), argus_pm<3>()};
+}
+
+// 2-instruction lightweight variant when %pm0..3 reads are not needed.
+__device__ __forceinline__ void argus_mark_op_fast(ArgusOpMark* ring, uint32_t idx, uint32_t op_id) {
+    ring[idx] = {argus_smid(), op_id, argus_globaltimer(), 0u, 0u, 0u, 0u};
 }

@@ -122,7 +122,10 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
         }
     }
 
-    // Initialize every counter in segment 0 to (count=valid, sum=0) so CUPTI evaluates finite 0.0 (never NaN)
+    // Initialize every counter in segment 0 to (count=valid, sum=INIT_VAL) so BOTH linear metrics
+    // and ratio metrics (num/den) evaluate to finite baselines (never NaN/Inf) and denominator
+    // counters produce a negative Jacobian that resolves cleanly instead of staying hash_<hex>.
+    const uint64_t INIT_VAL = 1000ull;
     auto xor_put = [&](size_t off, uint64_t val) {
         uint64_t iv; memcpy(&iv, init.data() + off, 8);
         uint64_t pv = iv ^ val;
@@ -135,11 +138,11 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
     for (const auto& c : L.counters) {
         size_t b0 = s0 + L.seg_hdr_sz + (size_t)c.rec_off * 32;
         xor_put(b0, c.valid_slots.size());
-        xor_put(b0 + 8, 0);
+        xor_put(b0 + 8, INIT_VAL);
         for (uint16_t sl : c.valid_slots) {
             size_t uo = b0 + 32 + (size_t)sl * 32;
             xor_put(uo, 1);
-            xor_put(uo + 8, 0);
+            xor_put(uo + 8, sl == c.valid_slots[0] ? INIT_VAL : 0ull);
         }
     }
 
@@ -151,31 +154,40 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
     cuptiProfilerHostEvaluateToGpuValues(&ev);
 
     const uint64_t IMP = 1000000ull;
-    for (auto& c : L.counters) {
+    std::vector<std::vector<double>> jac(L.counters.size(), std::vector<double>(mptrs.size(), 0.0));
+    std::vector<bool> is_ratio(mptrs.size(), false);
+    for (size_t ci = 0; ci < L.counters.size(); ++ci) {
+        auto& c = L.counters[ci];
         size_t b0 = s0 + L.seg_hdr_sz + (size_t)c.rec_off * 32;
-        xor_put(b0 + 8, IMP);
-        if (!c.valid_slots.empty()) xor_put(b0 + 32 + (size_t)c.valid_slots[0] * 32 + 8, IMP);
+        xor_put(b0 + 8, INIT_VAL + IMP);
+        if (!c.valid_slots.empty()) xor_put(b0 + 32 + (size_t)c.valid_slots[0] * 32 + 8, INIT_VAL + IMP);
         ev.pMetricValues = vals.data();
         if (cuptiProfilerHostEvaluateToGpuValues(&ev) == CUPTI_SUCCESS) {
             for (size_t m = 0; m < mptrs.size(); ++m) {
-                double b = (base_vals[m] == base_vals[m]) ? base_vals[m] : 0.0;
-                double v = vals[m];
-                if (v == v) {
-                    double dv = v - b;
-                    if (std::isfinite(dv) && (dv > 1e-9 || dv < -1e-9)) {
-                        if (!c.metric.empty()) c.metric += "|";
-                        c.metric += mptrs[m];
-                        if (c.scale == 1.0) c.scale = dv / (double)IMP;
-                    } else if (!std::isfinite(v) && std::isfinite(b)) {
-                        if (!c.metric.empty()) c.metric += "|";
-                        c.metric += mptrs[m];
-                    }
+                if (std::isfinite(base_vals[m]) && std::isfinite(vals[m])) {
+                    double dv = vals[m] - base_vals[m];
+                    jac[ci][m] = dv;
+                    if (dv < -1e-9) is_ratio[m] = true;
                 }
             }
         }
-        // Reset counter value back to 0 (keeping valid=1)
-        xor_put(b0 + 8, 0);
-        if (!c.valid_slots.empty()) xor_put(b0 + 32 + (size_t)c.valid_slots[0] * 32 + 8, 0);
+        // Reset counter value back to INIT_VAL (keeping valid=1)
+        xor_put(b0 + 8, INIT_VAL);
+        if (!c.valid_slots.empty()) xor_put(b0 + 32 + (size_t)c.valid_slots[0] * 32 + 8, INIT_VAL);
+    }
+    for (size_t ci = 0; ci < L.counters.size(); ++ci) {
+        auto& c = L.counters[ci];
+        for (size_t m = 0; m < mptrs.size(); ++m) {
+            double dv = jac[ci][m];
+            if (dv > 1e-9) {
+                if (!c.metric.empty()) c.metric += "|";
+                c.metric += mptrs[m];
+                if (!is_ratio[m] && c.scale == 1.0) c.scale = dv / (double)IMP;
+            } else if (dv < -1e-9) {
+                if (!c.metric.empty()) c.metric += "|";
+                c.metric += std::string(mptrs[m]) + "__denom";
+            }
+        }
     }
     // Restore original segment 0
     memcpy(post.data() + s0, saved.data(), L.seg_stride);
@@ -345,8 +357,8 @@ static bool setup_pm(CUcontext ctx) {
     }
 
     std::string def_m = is_range
-        ? "sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
-        : "sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed,lts__t_sectors_srcunit_tex.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum";
+        ? "sm__cycles_active.sum,sm__pipe_tensor_cycles_active.sum,l1tex__m_xbar2l1tex_read_bytes.sum,lts__t_sectors_srcunit_tex_op_read.sum,lts__t_sectors_srcunit_tex_lookup_hit.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum"
+        : "sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.sum,lts__t_sectors_srcunit_tex.sum,lts__t_sectors.sum,dram__bytes_read.sum,dram__bytes_write.sum";
     if (!build_config(is_range ? CUPTI_PROFILER_TYPE_RANGE_PROFILER : CUPTI_PROFILER_TYPE_PM_SAMPLING,
                       split_csv(env("ARGUS_METRICS", def_m.c_str())))) return false;
 
@@ -410,11 +422,14 @@ static void dump_range(int idx, const std::string& kn, double wall_us) {
     ev.ppMetricNames = g_mptrs.data(); ev.numMetrics = g_mptrs.size(); ev.rangeIndex = 0; ev.pMetricValues = vals.data();
     cuptiProfilerHostEvaluateToGpuValues(&ev);
 
+    uint64_t t0_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(g_t0.time_since_epoch()).count();
+    uint64_t t1_ns = t0_ns + (uint64_t)(wall_us * 1000.0);
+
     FILE* f = fopen(cpath, "w");
     if (f) {
         fprintf(f, "idx,t_start_ns,t_end_ns");
         for (auto& m : g_metrics) fprintf(f, ",%s", m.c_str());
-        fprintf(f, "\n0,0,0");
+        fprintf(f, "\n0,%llu,%llu", (unsigned long long)t0_ns, (unsigned long long)t1_ns);
         for (double v : vals) fprintf(f, ",%.10g", v);
         fprintf(f, "\n");
         fclose(f);
@@ -422,7 +437,7 @@ static void dump_range(int idx, const std::string& kn, double wall_us) {
     LopLayout L;
     if (parse_lop_layout(g_cdi, L) && L.num_segs > 0) {
         identify_counters(g_host, g_mptrs, g_cdi_init, g_cdi, L);
-        write_units_bin(upath, L, g_cdi_init, g_cdi, {0}, {0}, {0});
+        write_units_bin(upath, L, g_cdi_init, g_cdi, {t0_ns}, {t1_ns}, {0});
     }
     if (g_launchf) {
         fprintf(g_launchf, "{\"kind\":\"range\",\"range\":%d,\"kernel\":\"%s\",\"samples\":1,\"wall_us\":%.1f,\"csv\":\"%s\",\"units\":\"%s\"}\n",

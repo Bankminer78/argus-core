@@ -320,6 +320,77 @@ def test_filter_sass_by_kernel() -> None:
     assert "another_libtorch_kernel" not in filtered
 
 
+def test_auto_preserves_env_and_python_dash_c() -> None:
+    import os, subprocess, sys
+    from argus.capture import build_env
+    # Issue #14: build_env must NOT clobber pre-set ARGUS_* env vars when kwargs are None
+    base = {
+        "ARGUS_SKIP": "3", "ARGUS_MAX_RANGES": "7", "ARGUS_PROF_GATED": "1",
+        "ARGUS_INTERVAL_NS": "32", "ARGUS_PERIOD": "6", "ARGUS_SAVE_CDI": "1",
+        "ARGUS_ALLOW_REPLAY": "1", "ARGUS_TAG": "mytag",
+    }
+    env = build_env(mode="pm", out="/tmp/argus_test_out", base_env=base)
+    for k, v in base.items():
+        assert env[k] == v, f"{k} was clobbered: expected {v}, got {env[k]}"
+
+    # python3 -c "import argus.auto; ..." must re-exec with sys.orig_argv (preserving -c code!) and keep ARGUS_SKIP!
+    r = subprocess.run(
+        [sys.executable, "-c", "import os, argus.auto; print(os.environ['ARGUS_ACTIVE'], os.environ['ARGUS_SKIP'], os.environ['ARGUS_PROF_GATED'])"],
+        env={**os.environ, "ARGUS_MODE": "rm", "ARGUS_OUT": "/tmp/argus_auto_test", "ARGUS_SKIP": "2", "ARGUS_PROF_GATED": "1", "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, f"python -c import argus.auto failed: {r.stderr}"
+    assert r.stdout.strip() == "1 2 1", f"unexpected stdout: {r.stdout!r}"
+
+
+def test_dynamic_manifest_floors_op_marks_and_strict_json() -> None:
+    import json
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        # Issue #15: extra scalar columns on ops & tensors + top-level floors table + 32-byte ArgusOpMark binary
+        man = {
+            "ops": [
+                {"id": "op0", "name": "qkv_proj", "kind": "gemm", "M": 1024, "N": 4096, "K": 4096, "flops": 34359738368, "n_mma": 512},
+                {"id": "op1", "name": "mlp_up", "kind": "gemm", "M": 1024, "N": 11008, "K": 4096, "flops": 92341796864, "n_mma": 1376},
+            ],
+            "tensors": [
+                {"name": "W_qkv", "addr": "0x7f0001000000", "size_bytes": 33554432, "role": "weight", "persisting": True},
+            ],
+            "floors": {"d_star_dag_bytes": 100000000, "l2_star_dag_bytes": 400000000, "persist_arena_bytes": 82837504},
+        }
+        (p / "manifest.json").write_text(json.dumps(man))
+        (p / "cap_range_r0.csv").write_text("idx,t_start_ns,t_end_ns,dram__bytes_read.sum\n0,1000,2000,105000000\n")
+        # Write 2 32-byte ArgusOpMark records: {sm_id, op_id, t_ns, pm0, pm1, pm2, pm3}
+        marks = struct.pack("<IIQIIII", 58, 0, 1100, 10, 20, 30, 40) + struct.pack("<IIQIIII", 58, 1, 1500, 50, 60, 70, 80)
+        (p / "op_marks.bin").write_bytes(marks)
+
+        # Also test Issue #13: non-finite scale in ARGUS_U1 is sanitized to 1.0 & passes strict JSON (allow_nan=False)
+        buf = bytearray(b"ARGUSU1\x00")
+        buf += struct.pack("<II", 1, 1)
+        m = b"sm__ratio_metric"
+        buf += struct.pack("<QHHHHd", 0x99, 2, 2, 2, len(m), float("inf")) + m + np.array([0, 1], dtype=np.uint16).tobytes()
+        buf += np.array([1000], dtype=np.uint64).tobytes() + np.array([2000], dtype=np.uint64).tobytes()
+        buf += struct.pack("<QQ", 2, 10) + np.array([0, 10], dtype=np.uint64).tobytes()
+        (p / "cap_units_r0.bin").write_bytes(bytes(buf))
+
+        r = argus.open(p, tag="cap")
+        # Strict JSON serialization (allow_nan=False must succeed!)
+        json.dumps(r.meta(), allow_nan=False)
+        assert r.sql("SELECT COUNT(*) n FROM units WHERE val != val")[0]["n"] == 0  # zero NaNs from 0 * inf!
+
+        # Dynamic ops, tensors, floors, op_marks SQL
+        ratio = r.sql("SELECT s.dram__bytes_read_sum / f.d_star_dag_bytes AS r FROM samples s, floors f")[0]["r"]
+        assert abs(ratio - 1.05) < 1e-6
+        ops_r = r.sql("SELECT name, M, N, K, n_mma FROM ops ORDER BY id")
+        assert ops_r[0] == {"name": "qkv_proj", "M": 1024, "N": 4096, "K": 4096, "n_mma": 512}
+        assert r.sql("SELECT persisting FROM tensors")[0]["persisting"] == 1
+        om_r = r.sql("SELECT sm_id, op_id, t_ns, pm0, pm3 FROM op_marks ORDER BY t_ns")
+        assert om_r == [
+            {"sm_id": 58, "op_id": 0, "t_ns": 1100, "pm0": 10, "pm3": 40},
+            {"sm_id": 58, "op_id": 1, "t_ns": 1500, "pm0": 50, "pm3": 80},
+        ]
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -331,4 +402,6 @@ if __name__ == "__main__":
     test_lazy_sql_and_vectorized_units()
     test_compound_unit_coalesce_scaled_values_and_dict_protocol()
     test_filter_sass_by_kernel()
+    test_auto_preserves_env_and_python_dash_c()
+    test_dynamic_manifest_floors_op_marks_and_strict_json()
     print("ALL argus-core unit tests PASSED!")

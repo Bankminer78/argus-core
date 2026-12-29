@@ -34,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--rm-cfg", default=None, help="Path to RM EXEC_REG_OPS program file")
     p_c.add_argument("--rm-regops", default=None, help='Inline RM writes: "0xOFF=0xVAL,..."')
     p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (copied after capture)")
+    p_c.add_argument("--op-marks", default=None, help="Optional ArgusOpMark binary/CSV dump (copied after capture)")
     p_c.add_argument("--cubin", action="append", default=[], help="Extra .cubin/.fatbin/.so path for SASS dump (repeatable)")
     p_c.add_argument("--lock", default="/tmp/argus.lock", help="System-wide flock path (empty to disable)")
     p_c.add_argument("--retries", type=int, default=3, help="Auto-retry count on void 0-sample captures")
@@ -67,9 +68,10 @@ def main(argv: list[str] | None = None) -> int:
             skip=args.skip, max_ranges=args.max_ranges, prof_gated=args.prof_gated,
             save_cdi=args.save_cdi, allow_replay=args.allow_replay,
             rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
-            cubins=args.cubin or None, lock_path=args.lock or None, retries=args.retries,
+            op_marks=args.op_marks, cubins=args.cubin or None,
+            lock_path=args.lock or None, retries=args.retries,
         )
-        print(json.dumps(open_run(out, tag=args.tag).meta(), indent=2))
+        print(json.dumps(open_run(out, tag=args.tag).meta(), indent=2, allow_nan=False))
         return 0
 
     if args.cmd == "metrics":
@@ -84,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "info":
-        print(json.dumps(open_run(args.dir, arch=args.arch).meta(), indent=2))
+        print(json.dumps(open_run(args.dir, arch=args.arch).meta(), indent=2, allow_nan=False))
         return 0
 
     if args.cmd == "sql":

@@ -22,16 +22,19 @@ def find_cupti_lib() -> str:
     return ""
 
 
-def build_env(mode: str, out: str | Path, *, tag: str = "cap",
-              metrics: str | None = None, interval_ns: int = 100,
-              period: int = 8, kernel: str = "", skip: int = 0,
-              max_ranges: int = 32, prof_gated: bool = False,
-              save_cdi: bool = False, allow_replay: bool = False,
+def build_env(mode: str, out: str | Path, *, tag: str | None = None,
+              metrics: str | None = None, interval_ns: int | None = None,
+              period: int | None = None, kernel: str | None = None, skip: int | None = None,
+              max_ranges: int | None = None, prof_gated: bool | None = None,
+              save_cdi: bool | None = None, allow_replay: bool | None = None,
               rm_cfg: str | None = None, rm_regops: str | None = None,
               reg_ovr: str | None = None, reg_add: str | None = None,
               base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Construct environment variables for any Argus native primitive mode:
     'pc', 'pm', 'range', 'rm', or 'pc+rm' (simultaneous PC sampling + SMPC-only %pm0..%pm7!).
+
+    Any parameter left as None preserves an existing ARGUS_* variable from `base_env`/`os.environ`
+    (falling back to the documented default only when unset).
     """
     nb = native_dir()
     env = dict(base_env if base_env is not None else os.environ)
@@ -41,15 +44,21 @@ def build_env(mode: str, out: str | Path, *, tag: str = "cap",
         if cupti_lib not in ld.split(":"):
             env["LD_LIBRARY_PATH"] = f"{cupti_lib}:{ld}" if ld else cupti_lib
 
+    def _set_or_default(key: str, val: object, default: str) -> None:
+        if val is not None:
+            env[key] = str(val)
+        else:
+            env.setdefault(key, default)
+
     env["ARGUS_OUT"] = str(Path(out).resolve())
-    env["ARGUS_TAG"] = tag
-    env["ARGUS_PERIOD"] = str(period)
-    env["ARGUS_INTERVAL_NS"] = str(interval_ns)
-    env["ARGUS_SKIP"] = str(skip)
-    env["ARGUS_MAX_RANGES"] = str(max_ranges)
-    env["ARGUS_PROF_GATED"] = "1" if prof_gated else "0"
-    env["ARGUS_SAVE_CDI"] = "1" if save_cdi else "0"
-    env["ARGUS_ALLOW_REPLAY"] = "1" if allow_replay else "0"
+    _set_or_default("ARGUS_TAG", tag, "cap")
+    _set_or_default("ARGUS_PERIOD", period, "8")
+    _set_or_default("ARGUS_INTERVAL_NS", interval_ns, "100")
+    _set_or_default("ARGUS_SKIP", skip, "0")
+    _set_or_default("ARGUS_MAX_RANGES", max_ranges, "32")
+    _set_or_default("ARGUS_PROF_GATED", ("1" if prof_gated else "0") if prof_gated is not None else None, "0")
+    _set_or_default("ARGUS_SAVE_CDI", ("1" if save_cdi else "0") if save_cdi is not None else None, "0")
+    _set_or_default("ARGUS_ALLOW_REPLAY", ("1" if allow_replay else "0") if allow_replay is not None else None, "0")
     if kernel:
         env["ARGUS_KERNEL"] = kernel
     if metrics:
@@ -232,7 +241,8 @@ def open_lock_fd(path_str: str) -> int:
 
 def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "cap",
             lock_path: str | None = "/tmp/argus.lock", retries: int = 3,
-            manifest: str | Path | None = None, cubins: list[str | Path] | None = None,
+            manifest: str | Path | None = None, op_marks: str | Path | None = None,
+            cubins: list[str | Path] | None = None,
             dump_sass: bool = True, **kwargs) -> Path:
     """Run `cmd` under Argus telemetry with built-in flock serialization and void-capture auto-retry."""
     out_dir = Path(out).resolve()
@@ -266,7 +276,7 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
         if last_rc == 0 and not _is_void_capture(out_dir, tag, mode):
             break
 
-    # Copy manifest AFTER capture so runtime-emitted tensor pointers & ArgusOpMark timestamps are preserved.
+    # Copy manifest & optional device-side op_marks AFTER capture so runtime-emitted files are preserved.
     if manifest:
         mp = Path(manifest).resolve()
         dst = (out_dir / "manifest.json").resolve()
@@ -276,6 +286,16 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
         else:
             import sys
             print(f"[argus] warning: --manifest {manifest!r} not found after capture", file=sys.stderr)
+
+    if op_marks:
+        omp = Path(op_marks).resolve()
+        om_dst = (out_dir / ("op_marks.csv" if omp.suffix == ".csv" else "op_marks.bin")).resolve()
+        if omp.exists():
+            if omp != om_dst:
+                shutil.copy2(omp, om_dst)
+        else:
+            import sys
+            print(f"[argus] warning: --op-marks {op_marks!r} not found after capture", file=sys.stderr)
 
     if dump_sass:
         _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=str(kwargs.get("kernel", "") or ""))

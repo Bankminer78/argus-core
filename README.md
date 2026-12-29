@@ -30,7 +30,7 @@ python3 -m argus metrics --pm lts
 
 # 3. Capture per-unit 32 ns waveforms (every SM, L2 slice, DRAM channel) in 1 pass
 python3 -m argus capture --mode pm --interval-ns 32 \
-  --metrics sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.avg.pct_of_peak_sustained_elapsed,lts__t_sectors_srcunit_tex.sum,dram__bytes_read.sum,dram__bytes_write.sum \
+  --metrics sm__cycles_active.sum,sm__pipe_tensor_cycles_active_realtime.sum,lts__t_sectors_srcunit_tex.sum,dram__bytes_read.sum,dram__bytes_write.sum \
   --out ./cap_pm -- ./my_binary
 
 # 4. Capture per-unit per-launch counters in 1 pass (zero replay; includes Range-only L1/L2 read metrics)
@@ -65,9 +65,11 @@ run.sql("SELECT unit_idx, SUM(val) AS cycles FROM units WHERE metric LIKE '%cycl
 run.sql("SELECT warp, stall, COUNT(*) n FROM pc GROUP BY warp, stall ORDER BY n DESC LIMIT 10")
 ```
 
-### Optional Compiler Manifest (`--manifest plan.json`)
+### Optional Compiler Manifest (`--manifest plan.json`) & Device Op-Marks (`--op-marks`)
 
-Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, name, kind, t_start_ns, t_end_ns, pc_start, pc_end`) and `tensors` (`name, addr, size_bytes, role`), and `run.sql(...)` immediately exposes `ops` and `tensors` tables for per-op slicing and address/PC joins.
+Argus hardcodes zero runtime structs. Pass any JSON with optional `ops` (`id, name, kind, t_start_ns, t_end_ns, pc_start, pc_end` + **any extra scalar compiler columns** such as `M, N, K, flops, n_mma`), `tensors` (`name, addr, size_bytes, role` + extra scalar columns), and `floors` (1-row table of compiler byte/cycle floors such as `d_star_dag_bytes, l2_star_dag_bytes, persist_arena_bytes`). For single-launch persistent megakernels, emit 32-byte `ArgusOpMark` records with `argus_mark_op(ring, idx, op_id)` from `native/argus_pm.cuh` and pass `--op-marks marks.bin` to expose `op_marks(sm_id, op_id, t_ns, pm0, pm1, pm2, pm3)` directly in SQL.
+
+> **Note on timing under CUPTI Range/PM:** CUPTI serializes counter readback before post-launch `cudaEventRecord`, which inflates in-process `cudaEventElapsedTime`; use `launches.wall_us` or `samples.t_start_ns`/`t_end_ns` for launch duration.
 
 ---
 
