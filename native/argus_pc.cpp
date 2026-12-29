@@ -8,7 +8,7 @@
 //   ARGUS_PERIOD      log2(SM cycles), 5..31 (default: 8 => 256 cycles)
 //   ARGUS_KERNEL      optional kernel name substring filter
 //   ARGUS_SKIP        launches to skip (default: 0)
-//   ARGUS_MAX_RANGES  max launches to sample (default: 64)
+//   ARGUS_MAX_RANGES  max launches to sample (default: 256; 0 = unlimited)
 //   ARGUS_PROF_GATED  1 = only inside cudaProfilerStart/Stop (default: 0)
 //   ARGUS_HWBUF_MB    PMA hardware buffer MB (default: 512)
 #include <cuda.h>
@@ -47,8 +47,8 @@ static int alloc_global_range_idx(const std::string& dir, const std::string& tag
 }
 
 static std::string g_dir, g_tag, g_kernel, g_cur_kname;
-static int g_period = 8, g_skip = 0, g_max = 64, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
-static bool g_ok = false, g_gated = false, g_active = true, g_in_range = false;
+static int g_period = 8, g_skip = 0, g_max = 256, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
+static bool g_ok = false, g_gated = false, g_active = true, g_in_range = false, g_warned_max = false;
 static CUcontext g_ctx = nullptr;
 static std::vector<std::string> g_reason;
 static std::chrono::steady_clock::time_point g_t0;
@@ -240,7 +240,14 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
         if (!g_ctx) { CUcontext cur = nullptr; cuCtxGetCurrent(&cur); if (cur) g_ok = pc_setup(cur); }
         int idx = g_seen++;
         g_in_range = false;
-        if (!g_ok || idx < g_skip || g_cap >= g_max) return;
+        if (!g_ok || idx < g_skip) return;
+        if (g_max > 0 && g_cap >= g_max) {
+            if (!g_warned_max) {
+                g_warned_max = true;
+                fprintf(stderr, "[argus-pc] WARNING: ARGUS_MAX_RANGES=%d reached; skipping remaining launches (pass --max-ranges 0 for unlimited)\n", g_max);
+            }
+            return;
+        }
         cuCtxSynchronize();
         int fidx = alloc_global_range_idx(g_dir, g_tag, idx);
         tap_mark("start range=%d period=%d total=%llu", fidx, g_period, 0);
@@ -265,7 +272,7 @@ extern "C" int InitializeInjection(void) {
     g_kernel = env("ARGUS_KERNEL", "");
     g_period = atoi(env("ARGUS_PERIOD", "8").c_str());
     g_skip = atoi(env("ARGUS_SKIP", "0").c_str());
-    g_max = atoi(env("ARGUS_MAX_RANGES", "64").c_str());
+    g_max = atoi(env("ARGUS_MAX_RANGES", "256").c_str());
     g_gated = atoi(env("ARGUS_PROF_GATED", "0").c_str()) != 0;
     g_active = !g_gated;
 

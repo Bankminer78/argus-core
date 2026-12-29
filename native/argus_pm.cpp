@@ -11,7 +11,7 @@
 //   ARGUS_SAVE_CDI     1 = also dump raw cdi_init.bin + cdi_post.bin (default: 0)
 //   ARGUS_KERNEL       optional kernel name substring filter
 //   ARGUS_SKIP         launches to skip (default: 0)
-//   ARGUS_MAX_RANGES   max launches to capture (default: 32)
+//   ARGUS_MAX_RANGES   max launches to capture (default: 256; 0 = unlimited)
 //   ARGUS_PROF_GATED   1 = only inside cudaProfilerStart/Stop (default: 0)
 //   ARGUS_HWBUF_MB     PM hardware buffer MB (default: 256)
 //   ARGUS_CHUNK        PM minimum CounterDataImage samples (default: 16384 * ceil(100/interval_ns); auto-scales with wall_us/interval_ns)
@@ -275,7 +275,8 @@ static void write_units_bin(const char* path,
 
 // ---- Injector state ----
 static std::string g_dir, g_tag, g_mode, g_kernel, g_chip, g_cur_kname;
-static int g_skip = 0, g_max = 32, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
+static int g_skip = 0, g_max = 256, g_seen = 0, g_cap = 0, g_cur_idx = -1, g_sm_present = 0;
+static bool g_warned_max = false;
 static bool g_gated = false, g_active = true, g_ready = false, g_tried = false, g_in_range = false;
 static bool g_save_cdi = false, g_allow_replay = false;
 static uint64_t g_interval_ns = 100;
@@ -660,7 +661,14 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
         if (!g_kernel.empty() && !strstr(kn, g_kernel.c_str())) return;
         int idx = g_seen++;
         g_in_range = false;
-        if (idx < g_skip || g_cap >= g_max) return;
+        if (idx < g_skip) return;
+        if (g_max > 0 && g_cap >= g_max) {
+            if (!g_warned_max) {
+                g_warned_max = true;
+                fprintf(stderr, "[argus-pm] WARNING: ARGUS_MAX_RANGES=%d reached; skipping remaining launches (pass --max-ranges 0 for unlimited)\n", g_max);
+            }
+            return;
+        }
         CUcontext ctx = nullptr; cuCtxGetCurrent(&ctx);
         if (!setup_pm(ctx)) return;
         cuCtxSynchronize();
@@ -705,7 +713,7 @@ extern "C" int InitializeInjection(void) {
     g_mode = env("ARGUS_MODE", "pm");
     g_kernel = env("ARGUS_KERNEL", "");
     g_skip = atoi(env("ARGUS_SKIP", "0").c_str());
-    g_max = atoi(env("ARGUS_MAX_RANGES", "32").c_str());
+    g_max = atoi(env("ARGUS_MAX_RANGES", "256").c_str());
     g_gated = atoi(env("ARGUS_PROF_GATED", "0").c_str()) != 0;
     g_active = !g_gated;
     g_save_cdi = atoi(env("ARGUS_SAVE_CDI", "0").c_str()) != 0;

@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--period", type=int, default=8, help="PC sampling log2(SM cycles), 5..31")
     p_c.add_argument("--kernel", default="", help="Optional kernel name substring filter")
     p_c.add_argument("--skip", type=int, default=0)
-    p_c.add_argument("--max-ranges", type=int, default=32)
+    p_c.add_argument("--max-ranges", type=int, default=256, help="Max launches to capture per process (0 = unlimited)")
     p_c.add_argument("--prof-gated", action="store_true")
     p_c.add_argument("--save-cdi", action="store_true", help="Also retain raw LOPDATA cdi_init/post files")
     p_c.add_argument("--allow-replay", action="store_true", help="Allow P>1 replay in range mode")

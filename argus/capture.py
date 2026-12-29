@@ -55,7 +55,7 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
     _set_or_default("ARGUS_PERIOD", period, "8")
     _set_or_default("ARGUS_INTERVAL_NS", interval_ns, "100")
     _set_or_default("ARGUS_SKIP", skip, "0")
-    _set_or_default("ARGUS_MAX_RANGES", max_ranges, "32")
+    _set_or_default("ARGUS_MAX_RANGES", max_ranges, "256")
     _set_or_default("ARGUS_PROF_GATED", ("1" if prof_gated else "0") if prof_gated is not None else None, "0")
     _set_or_default("ARGUS_SAVE_CDI", ("1" if save_cdi else "0") if save_cdi is not None else None, "0")
     _set_or_default("ARGUS_ALLOW_REPLAY", ("1" if allow_replay else "0") if allow_replay is not None else None, "0")
