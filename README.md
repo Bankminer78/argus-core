@@ -67,7 +67,7 @@ tc_sm = run.per_sm("sm__pipe_tensor_cycles_active.sum")  # canonical (T, 148) fl
 el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) float64 -> tc_sm / el_sm is direct per-SM Cycle MFU!
 f = run.floors()                                         # 3-floor summary dict for last range (incl. dram_read_tbs / dram_write_tbs / dram_total_tbs / dram_bytes_per_clk for 0-MMA bandwidth-bound kernels; supports kernel="kmin", "all" / None / floors_all(), "sum", "avg"/"median" with skip=1; plus run.range_indices(kernel="kmin"))
 # Note: cmfu_slowest_sm uses active_cycles_max_sm (CUPTI-boundary-free end-to-end Cycle MFU), whereas cmfu_elapsed includes CUPTI AutoRange prologue/epilogue idle serialization clocks (cupti_boundary_idle_cycles).
-# Note: l2_warm_entry=True flags warm-L2 entry (dram_read_bytes < 0.5 * d_star_bytes); pass `--flush-l2` to `argus capture` (or call `argus.flush_l2()` before `cudaProfilerStart()`) to scrub L2 (>=2x L2, min 256 MiB) for cold DRAM floor captures.
+# Note: l2_warm_entry=True flags warm-L2 entry (dram_read_bytes < 0.5 * d_star_bytes); pass `--flush-l2` (once at capture entry) or `--flush-l2-each-range` (before every captured range for cold DRAM D* across multi-iteration <=L2 workloads), or call `argus.flush_l2()` before `cudaProfilerStart()`, to scrub L2 (>=2x L2, min 256 MiB).
 run.set_pc_roles({"D": [(0x0250, 0x2140), (0x21d0, 0x4480)], "M": [(0x4750, 0x6040)], "L": [(0x6040, 0x7000)]})  # PC-range or warp-slot role mapping (or `--pc-roles "kmin@0-7:D,kmin@8-11:ML"` / `--pc-roles "0-7:D,8-11:ML"` / `--pc-roles regions.json`)
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 

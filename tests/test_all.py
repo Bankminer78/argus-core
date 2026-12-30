@@ -2214,6 +2214,58 @@ def test_issue44_hbm_bw_floors_nonneg_pc_base_and_hotblocks():
         assert r3.pc_hotblocks(role="D", block_bytes=512) == []
 
 
+def test_issue45_flush_l2_each_range_cli_and_env():
+    """Issue #45: --flush-l2-each-range CLI flag, flush_l2_each_range kwarg, and ARGUS_FLUSH_L2 env preservation."""
+    import io
+    import os
+    import sys
+    from unittest import mock
+    from argus.__main__ import main as cli_main
+    from argus.capture import build_env
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "out"
+        # 1) build_env precedence & preservation
+        assert build_env("range", p, flush_l2_each_range=True, base_env={})["ARGUS_FLUSH_L2"] == "each"
+        assert build_env("range", p, flush_l2=True, flush_l2_each_range=True, base_env={})["ARGUS_FLUSH_L2"] == "each"
+        assert build_env("range", p, flush_l2=True, flush_l2_each_range=False, base_env={})["ARGUS_FLUSH_L2"] == "1"
+        assert build_env("range", p, flush_l2=False, base_env={"ARGUS_FLUSH_L2": "each"})["ARGUS_FLUSH_L2"] == "0"
+        assert build_env("range", p, base_env={"ARGUS_FLUSH_L2": "each"})["ARGUS_FLUSH_L2"] == "each"
+        assert build_env("range", p, base_env={})["ARGUS_FLUSH_L2"] == "0"
+
+        # 2) End-to-end CLI capture plumbing (using mode=rm with a child python that prints ARGUS_FLUSH_L2)
+        def _run_cli(flags: list[str], extra_env: dict[str, str] | None = None) -> tuple[str, dict]:
+            out_dir = Path(td) / f"cli_{len(list(Path(td).iterdir()))}"
+            probe = Path(td) / f"probe_{out_dir.name}.txt"
+            child_code = f"import os, pathlib; pathlib.Path({str(probe)!r}).write_text(os.environ.get('ARGUS_FLUSH_L2', '<unset>'))"
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("ARGUS_")}
+            if extra_env:
+                clean_env.update(extra_env)
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch("sys.stdout", buf):
+                rc = cli_main(["capture", "--mode", "rm", "--lock", "", "--out", str(out_dir), *flags, "--", sys.executable, "-c", child_code])
+            assert rc == 0, f"CLI exited {rc}"
+            meta = json.loads((out_dir / "argus_meta.json").read_text())
+            return probe.read_text(), meta
+
+        val_each, meta_each = _run_cli(["--flush-l2-each-range"])
+        assert val_each == "each" and meta_each.get("flush_l2") == "each"
+
+        val_both, meta_both = _run_cli(["--flush-l2", "--flush-l2-each-range"])
+        assert val_both == "each" and meta_both.get("flush_l2") == "each"
+
+        val_once, meta_once = _run_cli(["--flush-l2"], extra_env={"ARGUS_FLUSH_L2": "each"})
+        assert val_once == "1" and meta_once.get("flush_l2") == "1"
+
+        # Unset CLI flag must preserve caller's ARGUS_FLUSH_L2=each (not clobber to "0")
+        val_env, meta_env = _run_cli([], extra_env={"ARGUS_FLUSH_L2": "each"})
+        assert val_env == "each" and meta_env.get("flush_l2") == "each"
+
+        # Default (neither flag nor env): ARGUS_FLUSH_L2="0", omitted from argus_meta.json
+        val_def, meta_def = _run_cli([])
+        assert val_def == "0" and "flush_l2" not in meta_def
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -2246,4 +2298,5 @@ if __name__ == "__main__":
     test_issue42_multimodule_truncated_st_size_and_inline_pc_roles()
     test_issue43_multiprocess_hash_resolution_and_func_at_roles()
     test_issue44_hbm_bw_floors_nonneg_pc_base_and_hotblocks()
+    test_issue45_flush_l2_each_range_cli_and_env()
     print("ALL argus-core unit tests PASSED!")

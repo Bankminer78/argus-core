@@ -103,6 +103,7 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
               max_ranges: int | None = None, prof_gated: bool | None = None,
               save_cdi: bool | None = None, allow_replay: bool | None = None,
               strict_metrics: bool | None = None, flush_l2: bool | int | str | None = None,
+              flush_l2_each_range: bool | None = None,
               rm_cfg: str | None = None, rm_regops: str | None = None,
               reg_ovr: str | None = None, reg_add: str | None = None,
               base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -136,7 +137,9 @@ def build_env(mode: str, out: str | Path, *, tag: str | None = None,
     _set_or_default("ARGUS_SAVE_CDI", ("1" if save_cdi else "0") if save_cdi is not None else None, "0")
     _set_or_default("ARGUS_ALLOW_REPLAY", ("1" if allow_replay else "0") if allow_replay is not None else None, "0")
     _set_or_default("ARGUS_STRICT_METRICS", ("1" if strict_metrics else "0") if strict_metrics is not None else None, "0")
-    if flush_l2 is not None:
+    if flush_l2_each_range:
+        env["ARGUS_FLUSH_L2"] = "each"
+    elif flush_l2 is not None:
         if isinstance(flush_l2, bool):
             env["ARGUS_FLUSH_L2"] = "1" if flush_l2 else "0"
         else:
@@ -608,6 +611,9 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
     meta: dict[str, object] = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
     if kernel_filter:
         meta["kernel"] = kernel_filter
+    fl_val = env.get("ARGUS_FLUSH_L2", "0")
+    if fl_val and fl_val != "0":
+        meta["flush_l2"] = fl_val
     mstat_p = out_dir / f"{tag}_metrics.json"
     dropped: list[dict[str, str]] = []
     if mstat_p.exists():

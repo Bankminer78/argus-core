@@ -887,7 +887,8 @@ class Run:
               serialization idle clocks (`cupti_boundary_idle_cycles = elapsed_cycles_max_sm - active_cycles_max_sm`,
               typically ~80-150 us on B200) where 0 warps are resident, depressing `cmfu_elapsed` on sub-ms kernels.
             - `l2_warm_entry` is `True` when `d_star_bytes > 0` and `dram_read_bytes < 0.5 * d_star_bytes` (use
-              `--flush-l2` or `argus.flush_l2()` before `cudaProfilerStart()` for cold DRAM floors).
+              `--flush-l2`, `--flush-l2-each-range` for multi-iteration <=L2 workloads, or `argus.flush_l2()`
+              before `cudaProfilerStart()` for cold DRAM floors).
         """
         if launch is None and range_idx is None:
             return self.floors_all(skip=skip, kernel=kernel)

@@ -33,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--allow-replay", action="store_true", help="Allow P>1 replay in range mode")
     p_c.add_argument("--strict-metrics", action="store_true", help="Fail-fast if any requested metric cannot fit in P=1")
     p_c.add_argument("--flush-l2", action="store_true", help="Scrub L2 cache (>=2x L2, min 256 MiB) at capture window entry for cold DRAM floor")
+    p_c.add_argument("--flush-l2-each-range", action="store_true", help="Scrub L2 cache (>=2x L2, min 256 MiB) before every captured range for cold DRAM D* across multi-iteration captures")
     p_c.add_argument("--rm-cfg", default=None, help="Path to RM EXEC_REG_OPS program file")
     p_c.add_argument("--rm-regops", default=None, help='Inline RM writes: "0xOFF=0xVAL,..."')
     p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (copied after capture)")
@@ -71,9 +72,13 @@ def main(argv: list[str] | None = None) -> int:
             out = capture(
                 cmd, args.out, mode=args.mode, tag=args.tag, metrics=args.metrics,
                 interval_ns=args.interval_ns, period=args.period, kernel=args.kernel,
-                skip=args.skip, max_ranges=args.max_ranges, prof_gated=args.prof_gated,
-                save_cdi=args.save_cdi, allow_replay=args.allow_replay,
-                strict_metrics=args.strict_metrics, flush_l2=args.flush_l2,
+                skip=args.skip, max_ranges=args.max_ranges,
+                prof_gated=(True if args.prof_gated else None),
+                save_cdi=(True if args.save_cdi else None),
+                allow_replay=(True if args.allow_replay else None),
+                strict_metrics=(True if args.strict_metrics else None),
+                flush_l2=(True if args.flush_l2 else None),
+                flush_l2_each_range=(True if args.flush_l2_each_range else None),
                 rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
                 op_marks=args.op_marks, pc_roles=args.pc_roles, cubins=args.cubin or None,
                 lock_path=args.lock or None, retries=args.retries,
