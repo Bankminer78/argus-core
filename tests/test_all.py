@@ -1920,6 +1920,137 @@ def test_issue42_multimodule_truncated_st_size_and_inline_pc_roles():
         ]
 
 
+def test_issue43_multiprocess_hash_resolution_and_func_at_roles():
+    """Issue #43: cross-range hash_<64b> counter resolution (incl. compound sub-counters) + func@ inline --pc-roles."""
+    import sys as _sys
+
+    def _write_u1_hashes(path: Path, t0: int, t1: int, specs: list[tuple[int, str, int, int, float, list[int], int, list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for chash, m, nu, mr, sc, slots, _bc, _vals in specs:
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", chash, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, _, _, _, _, _, bc, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", bc, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1) Cross-resolve unnamed hash_<64b> raw counters in r0 (empty/dropped range) against resolved r1
+        #    including compound 3-way L1TEX sub-counters and LTS op_red - op_red__sub linear difference!
+        p = Path(td) / "mp_range"
+        p.mkdir()
+        h_act, h_l1a, h_l1b, h_red, h_red_sub, h_lts, h_dram = (
+            0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777
+        )
+        # r0: DRAM resolved, all non-DRAM unnamed (metric="") with fallback slots [0,1] and bcnt=0
+        _write_u1_hashes(p / "cap_units_r0.bin", 100, 200, [
+            (h_act,     "", 2, 4, 1.0, [0, 1], 0, [0, 0]),
+            (h_l1a,     "", 2, 4, 1.0, [0, 1], 0, [0, 0]),
+            (h_l1b,     "", 2, 4, 1.0, [0, 1], 0, [0, 0]),
+            (h_red,     "", 2, 4, 1.0, [0, 1], 0, [0, 0]),
+            (h_red_sub, "", 2, 4, 1.0, [0, 1], 0, [0, 0]),
+            (h_lts,     "", 184, 192, 1.0, list(range(184)), 0, [0] * 184),
+            (h_dram, "dram__bytes_read.sum", 2, 2, 32.0, [0, 1], 2, [0, 0]),
+        ])
+        # r1: all counters resolved with real floorswept physical slots [0, 3]
+        _write_u1_hashes(p / "cap_units_r1.bin", 300, 400, [
+            (h_act,     "sm__cycles_active.sum",                  2, 4,  1.0, [0, 3], 2, [1000, 1000]),
+            (h_l1a,     "l1tex__m_xbar2l1tex_read_bytes.sum",     2, 4, 32.0, [0, 3], 2, [300, 400]),
+            (h_l1b,     "l1tex__m_xbar2l1tex_read_bytes.sum",     2, 4, 32.0, [0, 3], 2, [200, 100]),
+            (h_red,     "lts__t_sectors_srcunit_tex_op_red.sum",  2, 4,  1.0, [0, 3], 2, [50, 50]),
+            (h_red_sub, "lts__t_sectors_srcunit_tex_op_red.sum__sub", 2, 4, 1.0, [0, 3], 2, [10, 20]),
+            (h_lts,     "lts__t_sectors.sum",                   184, 192, 1.0, list(range(184)), 184, [1] * 184),
+            (h_dram,    "dram__bytes_read.sum",                   2, 2, 32.0, [0, 1], 2, [10, 20]),
+        ])
+        r = argus.open(p, tag="cap")
+        uc = r.info()["unit_counters"]
+        names = [c["metric"] for c in uc]
+        assert not any(m.startswith("hash_") for m in names), f"Unresolved hash_* leaked: {names}"
+        assert set(names) == {
+            "sm__cycles_active.sum",
+            "l1tex__m_xbar2l1tex_read_bytes.sum",
+            "lts__t_sectors_srcunit_tex_op_red.sum",
+            "lts__t_sectors.sum",
+            "dram__bytes_read.sum",
+        }
+        assert all(c["segments"] == 2 for c in uc)
+        u = r.units()
+        assert u["l1tex__m_xbar2l1tex_read_bytes.sum"].valid_slots.tolist() == [0, 3]
+        assert u["l1tex__m_xbar2l1tex_read_bytes.sum"].values[1].sum() == 1000 * 32.0
+        assert u["lts__t_sectors_srcunit_tex_op_red.sum"].values[1].sum() == 70
+        # Also verify standalone B200 LTS domain inference for 184/192 even if unnamed
+        assert argus.lopdata.infer_unit_domain("hash_deadbeef", 184, 192, 1.0) == ("lts", 1.0)
+
+        # 2) Optional func@ qualifier in inline --pc-roles scopes labels strictly to matching kernels
+        p2 = Path(td) / "func_roles"
+        p2.mkdir()
+        aten_fn = "_ZN2at6native38distribution_elementwise_grid_stride_kernelEv"
+        kmin_fn = "kmin_universal"
+        base_a, base_k = 0x7F1000000000, 0x7F2000000000
+        (p2 / "sass.txt").write_text(
+            "\tcode for sm_100a\n"
+            f"\t\tFunction : {aten_fn}\n"
+            "        /*0000*/                   IMAD R0, R0, R1, RZ ;\n"
+            "        /*0100*/                   STG.E [R4], R2 ;\n"
+            f"\t\tFunction : {kmin_fn}\n"
+            "        /*0010*/                   IMAD R0, R0, R1, RZ ;\n"
+            "        /*4800*/                   FFMA R9, R2, R5, 1 ;\n"
+        )
+        pkts_a = _make_pma_pkt(1064, _enc_sm100(base_a + 0x0000, 8, 2, 1) + _enc_sm100(base_a + 0x0100, 8, 9, 1))
+        pkts_k = _make_pma_pkt(1064, _enc_sm100(base_k + 0x0010, 6, 3, 1) + _enc_sm100(base_k + 0x4800, 2, 10, 1))
+        (p2 / "cap_pma.bin").write_bytes(pkts_a + pkts_k)
+        (p2 / "cap_pc_r0.csv").write_text(f"pc_offset,reason,samples,crc,func\n0,long_scoreboard,1,1,{aten_fn}\n256,long_scoreboard,1,1,{aten_fn}\n")
+        (p2 / "cap_pc_r1.csv").write_text(f"pc_offset,reason,samples,crc,func\n16,wait,1,2,{kmin_fn}\n18432,barrier,1,2,{kmin_fn}\n")
+        (p2 / "cap_launches.jsonl").write_text(
+            json.dumps({"kind": "pc", "range": 0, "kernel": aten_fn, "samples": 2}) + "\n"
+            + json.dumps({"kind": "pc", "range": 1, "kernel": kmin_fn, "samples": 2}) + "\n"
+        )
+        (p2 / "cap_ioctl.log").write_text(
+            "MARK start range=0 period=8 total=0 dumped=0\n"
+            f"MARK stop range=0 period=8 total=2 dumped={len(pkts_a)}\n"
+            f"MARK start range=1 period=8 total=0 dumped={len(pkts_a)}\n"
+            f"MARK stop range=1 period=8 total=2 dumped={len(pkts_a) + len(pkts_k)}\n"
+        )
+
+        r2 = argus.open(p2, tag="cap")
+        for spec in (
+            "kmin@0-7:D,kmin@8-11:ML",
+            "kmin@D:0-7,kmin@ML:8-11",
+            "0-7:D@kmin,8-11:ML@kmin",
+        ):
+            r2.set_pc_roles(spec)
+            got = {
+                (row["func"], row["role"]): row["n"]
+                for row in r2.sql("SELECT func, role, SUM(samples) AS n FROM pc_agg GROUP BY func, role")
+            }
+            assert got == {
+                (aten_fn, ""): 2,
+                (kmin_fn, "D"): 1,
+                (kmin_fn, "ML"): 1,
+            }, f"{spec}: {got}"
+
+        # Also test func@ with PC-offset ranges and C++ namespace :: in func name
+        r2.set_pc_roles("at::native@0x0000-0x0100:RNG,kmin@0x4000-0x5000:MainLoop")
+        norm_ns = argus.Run._normalize_roles("at::native@0x0000-0x0100:RNG,kmin@0x4000-0x5000:MainLoop")
+        assert norm_ns == [
+            {"name": "RNG", "pc_start": 0x0000, "pc_end": 0x0100, "func": "at::native"},
+            {"name": "MainLoop", "pc_start": 0x4000, "pc_end": 0x5000, "func": "kmin"},
+        ]
+        # Verify capture(..., pc_roles="kmin@0-7:D,kmin@8-11:ML") persists func field to pc_roles.json
+        cap_out = Path(td) / "cap_func_roles"
+        argus.capture(
+            [_sys.executable, "-c", "pass"],
+            cap_out, mode="rm", pc_roles="kmin@0-7:D,kmin@8-11:ML", dump_sass=False, lock_path="",
+        )
+        assert json.loads((cap_out / "pc_roles.json").read_text()) == [
+            {"name": "D", "warp_start": 0, "warp_end": 7, "func": "kmin"},
+            {"name": "ML", "warp_start": 8, "warp_end": 11, "func": "kmin"},
+        ]
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1950,4 +2081,5 @@ if __name__ == "__main__":
     test_issue39_xbar_write_rate_and_pc_sass_views()
     test_issue40_floors_kernel_filter()
     test_issue42_multimodule_truncated_st_size_and_inline_pc_roles()
+    test_issue43_multiprocess_hash_resolution_and_func_at_roles()
     print("ALL argus-core unit tests PASSED!")

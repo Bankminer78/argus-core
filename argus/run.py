@@ -544,8 +544,22 @@ class Run:
         return (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, str)
 
     @classmethod
+    def _split_inline_role_body(cls, body: str) -> tuple[re.Match[str], str] | None:
+        if ":" not in body:
+            return None
+        left, right = body.split(":", 1)
+        ls, rs = left.strip(), right.strip()
+        ml = cls._INLINE_ROLE_RANGE_RE.match(ls)
+        mr = cls._INLINE_ROLE_RANGE_RE.match(rs)
+        if ml and rs:
+            return ml, rs
+        if mr and ls:
+            return mr, ls
+        return None
+
+    @classmethod
     def _parse_inline_roles(cls, spec: str) -> list[dict[str, Any]]:
-        """Parse inline role specs like `'0-7:D,8-11:ML'` (warp slots) or `'0x0250-0x2140:D,0x4750-0x6040:M'` (PC offsets)."""
+        """Parse inline role specs like `'0-7:D,8-11:ML'`, `'kmin@0-7:D,kmin@8-11:ML'`, or `'0x0250-0x2140:D,0x4750-0x6040:M'`."""
         s = spec.strip()
         if not s:
             raise ValueError("Empty inline role spec")
@@ -554,18 +568,25 @@ class Run:
             tok = raw_tok.strip()
             if not tok:
                 continue
-            if ":" not in tok:
-                raise ValueError(f"Invalid inline role token {tok!r}; expected '<range>:<role>' or '<role>:<range>'")
-            left, right = tok.split(":", 1)
-            ls, rs = left.strip(), right.strip()
-            ml = cls._INLINE_ROLE_RANGE_RE.match(ls)
-            mr = cls._INLINE_ROLE_RANGE_RE.match(rs)
-            if ml and rs:
-                rm, rname = ml, rs
-            elif mr and ls:
-                rm, rname = mr, ls
+            fn = ""
+            parsed: tuple[re.Match[str], str] | None = None
+            if "@" in tok:
+                a, b = tok.split("@", 1)
+                a, b = a.strip(), b.strip()
+                pb = cls._split_inline_role_body(b)
+                if pb is not None and a:
+                    fn, parsed = a, pb
+                else:
+                    pa = cls._split_inline_role_body(a)
+                    if pa is not None and b:
+                        fn, parsed = b, pa
             else:
-                raise ValueError(f"Invalid inline role token {tok!r}; expected '<range>:<role>' or '<role>:<range>'")
+                parsed = cls._split_inline_role_body(tok)
+            if parsed is None:
+                raise ValueError(
+                    f"Invalid inline role token {tok!r}; expected '[func@]<range>:<role>' or '[func@]<role>:<range>'"
+                )
+            rm, rname = parsed
             lo_s = rm.group("lo")
             hi_s = rm.group("hi") or lo_s
             has_w = bool(rm.group("w") or rm.group("w2"))
@@ -579,10 +600,14 @@ class Run:
                 and 0 <= lo <= hi < 64
                 and not (hi >= 16 and (lo % 16 == 0) and (hi % 16 == 0))
             )
-            if is_warp:
-                out.append({"name": rname, "warp_start": lo, "warp_end": hi})
-            else:
-                out.append({"name": rname, "pc_start": lo, "pc_end": hi})
+            entry: dict[str, Any] = (
+                {"name": rname, "warp_start": lo, "warp_end": hi}
+                if is_warp
+                else {"name": rname, "pc_start": lo, "pc_end": hi}
+            )
+            if fn:
+                entry["func"] = fn
+            out.append(entry)
         if not out:
             raise ValueError(f"No role intervals found in {spec!r}")
         return out
@@ -669,7 +694,7 @@ class Run:
         """Register PC-offset or warp-slot role intervals to populate `pc.role`, `pc_agg.role`, and the `roles` SQL table.
 
         Accepts:
-        - Inline spec string: `'0-7:D,8-11:ML'` (warp slots) or `'0x0250-0x2140:D,0x4750-0x6040:M'` (PC offsets)
+        - Inline spec string: `'0-7:D,8-11:ML'` (warp slots), `'kmin@0-7:D,kmin@8-11:ML'` (scoped to kernels matching `kmin`), or `'0x0250-0x2140:D,0x4750-0x6040:M'` (PC offsets)
         - `dict[str, list[(pc_start, pc_end)]]`: multiple disjoint intervals per role, e.g.:
           `r.set_pc_roles({'D': [(0x0250, 0x2140), (0x21d0, 0x4480)], 'M': [(0x4750, 0x6040)], 'L': [(0x6040, 0x7000)]})`
         - `dict[str, (pc_start, pc_end[, func])]`: single interval per role
@@ -1408,8 +1433,10 @@ class Run:
                 ps = int(r["pc_start"], 0) if isinstance(r["pc_start"], str) else int(r["pc_start"])
                 pe = int(r["pc_end"], 0) if isinstance(r["pc_end"], str) else int(r["pc_end"])
                 pc_parsed.append((nm, ps, pe, fn))
-        starts = {ps for _, ps, _, _ in pc_parsed}
-        pc_ranges = [(nm, ps, pe, fn, pe not in starts) for nm, ps, pe, fn in pc_parsed]
+        starts_by_fn: dict[str, set[int]] = {}
+        for _, ps, _, fn in pc_parsed:
+            starts_by_fn.setdefault(fn, set()).add(ps)
+        pc_ranges = [(nm, ps, pe, fn, pe not in starts_by_fn.get(fn, set())) for nm, ps, pe, fn in pc_parsed]
         return pc_ranges, warp_parsed
 
     def _map_roles(self, offsets: list[int], funcs: Any, warps: list[int] | None = None) -> Any:

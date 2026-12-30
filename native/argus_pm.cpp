@@ -37,6 +37,7 @@
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 static std::string env(const char* k, const char* d) { const char* v = getenv(k); return v ? v : d; }
@@ -84,6 +85,14 @@ struct LopLayout {
     std::vector<LopCounter> counters;
 };
 
+struct LopCachedCounter {
+    std::string metric;
+    double scale = 1.0;
+    std::vector<uint16_t> valid_slots;
+    bool has_real_slots = false;
+};
+static std::unordered_map<uint64_t, LopCachedCounter> g_lop_cache;
+
 static bool parse_lop_layout(const std::vector<uint8_t>& post, LopLayout& L) {
     if (post.size() < 400 || memcmp(post.data(), "LOPDATA", 7) != 0) return false;
     auto u32 = [&](size_t o) { uint32_t v; memcpy(&v, post.data() + o, 4); return v; };
@@ -130,15 +139,25 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
     std::vector<uint8_t> saved(post.begin() + s0, post.begin() + s0 + L.seg_stride);
 
     // First discover exact physical valid_slots for each counter from the real segment 0
-    for (auto& c : L.counters) {
+    std::vector<bool> real_slots(L.counters.size(), false);
+    for (size_t ci = 0; ci < L.counters.size(); ++ci) {
+        auto& c = L.counters[ci];
         size_t b0 = s0 + L.seg_hdr_sz + (size_t)c.rec_off * 32;
         c.valid_slots.clear();
         for (uint16_t u = 0; u < c.max_recs; ++u) {
             if (xor_u64(init.data(), post.data(), b0 + 32 + (size_t)u * 32) != 0)
                 c.valid_slots.push_back(u);
         }
-        if (c.valid_slots.empty()) {
-            for (uint16_t u = 0; u < c.num_units; ++u) c.valid_slots.push_back(u);
+        if (!c.valid_slots.empty()) {
+            real_slots[ci] = true;
+        } else {
+            auto it = g_lop_cache.find(c.hash);
+            if (it != g_lop_cache.end() && !it->second.valid_slots.empty()) {
+                c.valid_slots = it->second.valid_slots;
+                real_slots[ci] = it->second.has_real_slots;
+            } else {
+                for (uint16_t u = 0; u < c.num_units; ++u) c.valid_slots.push_back(u);
+            }
         }
     }
 
@@ -213,6 +232,19 @@ static void identify_counters(CUpti_Profiler_Host_Object* host,
                 } else {
                     c.metric += std::string(mptrs[m]) + "__denom";
                 }
+            }
+        }
+        if (!c.metric.empty()) {
+            auto it = g_lop_cache.find(c.hash);
+            if (it == g_lop_cache.end() || (!it->second.has_real_slots && real_slots[ci])) {
+                g_lop_cache[c.hash] = LopCachedCounter{c.metric, c.scale, c.valid_slots, real_slots[ci]};
+            }
+        } else {
+            auto it = g_lop_cache.find(c.hash);
+            if (it != g_lop_cache.end() && !it->second.metric.empty()) {
+                c.metric = it->second.metric;
+                c.scale = it->second.scale;
+                if (!it->second.valid_slots.empty()) c.valid_slots = it->second.valid_slots;
             }
         }
     }
@@ -308,6 +340,7 @@ static void pm_cleanup() {
     if (g_pm) { CUpti_PmSampling_Disable_Params d = {CUpti_PmSampling_Disable_Params_STRUCT_SIZE}; d.pPmSamplingObject = g_pm; cuptiPmSamplingDisable(&d); g_pm = nullptr; }
     if (g_rp) { CUpti_RangeProfiler_Disable_Params d = {CUpti_RangeProfiler_Disable_Params_STRUCT_SIZE}; d.pRangeProfilerObject = g_rp; cuptiRangeProfilerDisable(&d); g_rp = nullptr; }
     if (g_host) { CUpti_Profiler_Host_Deinitialize_Params d = {CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE}; d.pHostObject = g_host; cuptiProfilerHostDeinitialize(&d); g_host = nullptr; }
+    g_lop_cache.clear();
     if (g_launchf) { fclose(g_launchf); g_launchf = nullptr; }
 }
 
@@ -789,8 +822,12 @@ static void CUPTIAPI on_cb(void*, CUpti_CallbackDomain dom, CUpti_CallbackId id,
             sc.range = CUPTI_UserRange; sc.replayMode = CUPTI_UserReplay;
             sc.maxRangesPerPass = 1; sc.numNestingLevels = 1; sc.minNestingLevel = 1; sc.targetNestingLevel = 1;
             if (cuptiRangeProfilerSetConfig(&sc) == CUPTI_SUCCESS) {
+                // Use a short fixed CUPTI range name ("r0") instead of the full mangled symbol:
+                // long PyTorch/C++ mangled names (300-500+ chars) overflow CUPTI's internal
+                // CounterDataImage range-tree string buffer and cause DecodeData to zero/drop
+                // the range (NaN CSV + unnamed hash_* counters). Full `kn` is recorded in launches.jsonl.
                 CUpti_RangeProfiler_Start_Params st = {CUpti_RangeProfiler_Start_Params_STRUCT_SIZE}; st.pRangeProfilerObject = g_rp;
-                CUpti_RangeProfiler_PushRange_Params pr = {CUpti_RangeProfiler_PushRange_Params_STRUCT_SIZE}; pr.pRangeProfilerObject = g_rp; pr.pRangeName = kn;
+                CUpti_RangeProfiler_PushRange_Params pr = {CUpti_RangeProfiler_PushRange_Params_STRUCT_SIZE}; pr.pRangeProfilerObject = g_rp; pr.pRangeName = "r0";
                 if (cuptiRangeProfilerStart(&st) == CUPTI_SUCCESS && cuptiRangeProfilerPushRange(&pr) == CUPTI_SUCCESS) {
                     g_in_range = true; g_cur_idx = alloc_global_range_idx(g_dir, g_tag, idx); g_cur_kname = kn; g_cap++;
                     g_t0 = std::chrono::steady_clock::now();

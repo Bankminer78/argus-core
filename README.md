@@ -68,7 +68,7 @@ el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) fl
 f = run.floors()                                         # 3-floor summary dict for last range (supports kernel="kmin" exact/substring/regex filter, "all" / None / floors_all() for per-launch series, "sum" for Fwd+Bwd DAGs, "avg"/"median" with skip=1; plus run.range_indices(kernel="kmin"))
 # Note: cmfu_slowest_sm uses active_cycles_max_sm (CUPTI-boundary-free end-to-end Cycle MFU), whereas cmfu_elapsed includes CUPTI AutoRange prologue/epilogue idle serialization clocks (cupti_boundary_idle_cycles).
 # Note: l2_warm_entry=True flags warm-L2 entry (dram_read_bytes < 0.5 * d_star_bytes); pass `--flush-l2` to `argus capture` (or call `argus.flush_l2()` before `cudaProfilerStart()`) to scrub L2 (>=2x L2, min 256 MiB) for cold DRAM floor captures.
-run.set_pc_roles({"D": [(0x0250, 0x2140), (0x21d0, 0x4480)], "M": [(0x4750, 0x6040)], "L": [(0x6040, 0x7000)]})  # PC-range or warp-slot role mapping (or `--pc-roles "0-7:D,8-11:ML"` / `--pc-roles regions.json`)
+run.set_pc_roles({"D": [(0x0250, 0x2140), (0x21d0, 0x4480)], "M": [(0x4750, 0x6040)], "L": [(0x6040, 0x7000)]})  # PC-range or warp-slot role mapping (or `--pc-roles "kmin@0-7:D,kmin@8-11:ML"` / `--pc-roles "0-7:D,8-11:ML"` / `--pc-roles regions.json`)
 raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 
 # Arbitrary SQL over lazy-loaded tables:

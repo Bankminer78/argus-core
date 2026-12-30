@@ -24,7 +24,7 @@ def infer_unit_domain(metric: str, num_units: int, max_recs: int, scale: float,
     m = metric.lower()
     if "dram__" in m or "fbpa__" in m:
         return "dram", 1.0
-    if "lts__" in m:
+    if "lts__" in m or (num_units == 184 and max_recs == 192):
         return "lts", 1.0
     if "l1tex__" in m:
         return "l1tex", 1.0
@@ -227,6 +227,48 @@ def stack_unit_series(series_list: list[UnitSeries], range_ids: list[int]) -> Un
         r0 = np.full(len(s0.t_start_ns), range_ids[0], dtype=np.int64)
         return UnitSeries(t_start_ns=s0.t_start_ns, t_end_ns=s0.t_end_ns,
                           counters=s0.counters, raw_counters=s0.raw_counters, range_idx=r0)
+
+    # Cross-resolve any unnamed `hash_<64b>` raw counters (e.g. from a 0-block or empty range)
+    # against exact 64-bit hardware counter hashes resolved in sibling ranges, then re-coalesce
+    # so compound sub-counters (L1TEX read = lsu+tex+tma, LTS op_red = pos - __sub) align cleanly.
+    known_by_hash: dict[int, tuple[str, float, np.ndarray, bool]] = {}
+    for s in series_list:
+        for c in (s.raw_counters if s.raw_counters is not None else s.counters):
+            if c.hash and not c.metric.startswith("hash_"):
+                has_data = bool(np.any(c.block_count > 0))
+                prev = known_by_hash.get(c.hash)
+                if prev is None or (not prev[3] and has_data):
+                    known_by_hash[c.hash] = (c.metric, c.scale, c.valid_slots, has_data)
+
+    if known_by_hash:
+        resolved_list: list[UnitSeries] = []
+        for s in series_list:
+            if any(c.metric.startswith("hash_") for c in s.counters):
+                src_raw = s.raw_counters if s.raw_counters is not None else s.counters
+                fixed_raw: list[UnitCounter] = []
+                changed = False
+                for c in src_raw:
+                    if c.metric.startswith("hash_") and c.hash in known_by_hash:
+                        km, ks, kv, _ = known_by_hash[c.hash]
+                        use_slots = kv if (len(kv) == len(c.valid_slots) and not np.any(c.block_count > 0)) else c.valid_slots
+                        fixed_raw.append(UnitCounter(
+                            hash=c.hash, metric=km, scale=ks,
+                            num_units=c.num_units, max_recs=c.max_recs, valid_slots=use_slots,
+                            block_count=c.block_count, block_sum=c.block_sum, raw_values=c.raw_values,
+                        ))
+                        changed = True
+                    else:
+                        fixed_raw.append(c)
+                if changed:
+                    resolved_list.append(UnitSeries(
+                        t_start_ns=s.t_start_ns, t_end_ns=s.t_end_ns,
+                        counters=_coalesce_counters(fixed_raw), raw_counters=fixed_raw,
+                        range_idx=s.range_idx,
+                    ))
+                    continue
+            resolved_list.append(s)
+        series_list = resolved_list
+
     t_start = np.concatenate([s.t_start_ns for s in series_list])
     t_end = np.concatenate([s.t_end_ns for s in series_list])
     r_idx = np.concatenate([np.full(len(s.t_start_ns), rid, dtype=np.int64) for s, rid in zip(series_list, range_ids)])
