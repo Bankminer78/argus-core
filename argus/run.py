@@ -332,7 +332,8 @@ class Run:
         """Return exact-int64-timestamped aggregate metrics as dict[str, np.ndarray].
 
         Stacks all ranges `r0 .. r{N-1}` along axis 0 by default (adding a `range` int64 column),
-        or loads a single launch when `range_idx` / `launch` is specified.
+        or loads a single launch when `range_idx` / `launch` is specified (negative indices such as
+        `-1` select from the end of available captured ranges, matching `floors()`).
         """
         if range_idx is None and launch is not None:
             range_idx = launch
@@ -343,6 +344,19 @@ class Run:
         if not files:
             return {}
         if range_idx is not None:
+            if range_idx < 0:
+                if -len(files) <= range_idx < 0:
+                    target = files[range_idx]
+                    rid = _range_num(target)
+                    d = _read_samples_csv(target)
+                    if d:
+                        n = len(next(iter(d.values())))
+                        d["range"] = np.full(n, rid, dtype=np.int64)
+                    return d
+                avail = [_range_num(f) for f in files]
+                raise IndexError(
+                    f"Range index {range_idx} out of range for {len(files)} samples file(s) in {self.dir}; available: {avail}"
+                )
             for f in files:
                 if _range_num(f) == range_idx:
                     d = _read_samples_csv(f)
@@ -393,13 +407,15 @@ class Run:
         """Return UnitSight per-unit counter tensors (UnitSeries), or a single UnitCounter if given a metric name.
 
         Stacks all ranges `r0 .. r{N-1}` along axis 0 by default (e.g. shape `(N, U)` for N range launches),
-        or selects a single launch when `range_idx` / `launch` is provided.
+        or selects a single launch when `range_idx` / `launch` is provided (negative indices such as `-1`
+        select from the end of available captured ranges, matching `floors()`).
 
         Examples:
             run.units()                                   -> stacked UnitSeries across all launches
+            run.units(-1) / run.units(launch=-1)          -> UnitSeries for last captured launch
             run.units(0) / run.units(launch=0)            -> UnitSeries for launch 0
             run.units("sm__cycles_elapsed.sum")           -> UnitCounter stacked across all launches
-            run.units("sm__cycles_elapsed.sum", launch=2) -> UnitCounter for launch 2
+            run.units("sm__cycles_elapsed.sum", launch=-1)-> UnitCounter for last captured launch
         """
         if isinstance(range_idx, str):
             metric = range_idx
@@ -411,14 +427,24 @@ class Run:
         ufiles = _sorted_range_files(list(self.dir.glob(f"{self.tag}_units_r*.bin")))
         if ufiles:
             if range_idx is not None:
-                matches = [f for f in ufiles if _range_num(f) == range_idx]
-                if not matches:
-                    raise FileNotFoundError(f"No units file for range {range_idx}")
-                target = matches[0]
+                if range_idx < 0:
+                    if not (-len(ufiles) <= range_idx < 0):
+                        avail = [_range_num(f) for f in ufiles]
+                        raise IndexError(
+                            f"Range index {range_idx} out of range for {len(ufiles)} units file(s) in {self.dir}; available: {avail}"
+                        )
+                    target = ufiles[range_idx]
+                    rid = _range_num(target)
+                else:
+                    matches = [f for f in ufiles if _range_num(f) == range_idx]
+                    if not matches:
+                        raise FileNotFoundError(f"No units file for range {range_idx}")
+                    target = matches[0]
+                    rid = range_idx
                 series = self._units_cache.get(target)
                 if series is None:
                     series = decode_units_bin(target)
-                    series.range_idx = np.full(len(series.t_start_ns), range_idx, dtype=np.int64)
+                    series.range_idx = np.full(len(series.t_start_ns), rid, dtype=np.int64)
                     self._units_cache[target] = series
             elif len(ufiles) == 1:
                 target = ufiles[0]
@@ -434,12 +460,14 @@ class Run:
                     decoded = []
                     rids = []
                     for f in ufiles:
+                        rid_i = _range_num(f)
                         s_i = self._units_cache.get(f)
                         if s_i is None:
                             s_i = decode_units_bin(f)
+                            s_i.range_idx = np.full(len(s_i.t_start_ns), rid_i, dtype=np.int64)
                             self._units_cache[f] = s_i
                         decoded.append(s_i)
-                        rids.append(_range_num(f))
+                        rids.append(rid_i)
                     series = stack_unit_series(decoded, rids)
                     self._units_cache[stack_key] = series
         else:
@@ -447,11 +475,30 @@ class Run:
             inits = _sorted_range_files(list(self.dir.glob(f"{self.tag}_cdi_init_r*.bin")))
             posts = _sorted_range_files(list(self.dir.glob(f"{self.tag}_cdi_post_r*.bin")))
             if inits and posts:
-                target = posts[0]
-                series = self._units_cache.get(target)
+                pairs = [
+                    (init_f, post_f, _range_num(post_f))
+                    for init_f, post_f in zip(inits, posts)
+                ]
+                if range_idx is not None:
+                    if range_idx < 0:
+                        if not (-len(pairs) <= range_idx < 0):
+                            avail = [r for _, _, r in pairs]
+                            raise IndexError(
+                                f"Range index {range_idx} out of range for {len(pairs)} CDI file(s) in {self.dir}; available: {avail}"
+                            )
+                        init_t, post_t, rid_t = pairs[range_idx]
+                    else:
+                        matched_p = [x for x in pairs if x[2] == range_idx]
+                        if not matched_p:
+                            raise FileNotFoundError(f"No units file for range {range_idx}")
+                        init_t, post_t, rid_t = matched_p[0]
+                else:
+                    init_t, post_t, rid_t = pairs[0]
+                series = self._units_cache.get(post_t)
                 if series is None:
-                    series = decode_lopdata_xor(inits[0], posts[0])
-                    self._units_cache[target] = series
+                    series = decode_lopdata_xor(init_t, post_t)
+                    series.range_idx = np.full(len(series.t_start_ns), rid_t, dtype=np.int64)
+                    self._units_cache[post_t] = series
         if metric is not None:
             if series is None:
                 raise KeyError(f"No units data available in {self.dir} for metric {metric!r}")

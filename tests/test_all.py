@@ -2266,6 +2266,85 @@ def test_issue45_flush_l2_each_range_cli_and_env():
         assert val_def == "0" and "flush_l2" not in meta_def
 
 
+def test_issue46_negative_range_idx_units_per_sm_samples():
+    """Issue #46: normalize negative range_idx (e.g. -1) consistently across units(), per_sm(), samples(), and floors()."""
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "neg_ranges"
+        p.mkdir()
+        # Non-contiguous range IDs (r1, r3, r5) to test true index normalization vs naive rids[-1]
+        range_specs = [
+            (1, [100, 110], [400, 400, 400, 400, 440, 440, 440, 440]),
+            (3, [200, 220], [800, 800, 800, 800, 880, 880, 880, 880]),
+            (5, [300, 330], [1200, 1200, 1200, 1200, 1320, 1320, 1320, 1320]),
+        ]
+        for rid, act, tc in range_specs:
+            _write_u1(p / f"cap_units_r{rid}.bin", rid * 1000, rid * 1000 + 500, [
+                ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], act),
+                ("sm__pipe_tensor_cycles_active.sum", 8, 8, 1.0, list(range(8)), tc),
+            ])
+            (p / f"cap_range_r{rid}.csv").write_text(
+                f"idx,t_start_ns,t_end_ns,sm__cycles_active.sum\n0,{rid*1000},{rid*1000+500},{sum(act)}\n"
+            )
+
+        r = argus.open(p, tag="cap")
+        # Call stacked units() first to verify cached single-range series also preserves resolved range_idx
+        u_all = r.units()
+        assert u_all.range_idx.tolist() == [1, 3, 5]
+
+        # Negative indexing on units(), per_sm(), samples() matches floors()
+        for neg_idx, expected_rid, expected_act, expected_tc_sm in [
+            (-1, 5, [300.0, 330.0], [1200.0, 1320.0]),
+            (-2, 3, [200.0, 220.0], [800.0, 880.0]),
+            (-3, 1, [100.0, 110.0], [400.0, 440.0]),
+        ]:
+            assert r.floors(neg_idx)["range_idx"] == expected_rid
+            u_neg = r.units(neg_idx)
+            assert u_neg.range_idx.tolist() == [expected_rid]
+            assert np.allclose(u_neg["sm__cycles_active.sum"].values, [expected_act])
+            assert np.allclose(r.units("sm__cycles_active.sum", launch=neg_idx).values, [expected_act])
+            assert np.allclose(r.per_sm("sm__cycles_active.sum", range_idx=neg_idx), [expected_act])
+            assert np.allclose(r.per_sm("sm__pipe_tensor_cycles_active.sum", range_idx=neg_idx), [expected_tc_sm])
+            assert np.allclose(r.per_sm("sm__pipe_tensor_cycles_active.sum", launch=neg_idx), [expected_tc_sm])
+            s_neg = r.samples(neg_idx)
+            assert s_neg["range"].tolist() == [expected_rid]
+            assert float(s_neg["sm__cycles_active.sum"][0]) == sum(expected_act)
+
+        # Out-of-bounds negative index raises IndexError consistently across units(), per_sm(), samples(), floors()
+        for fn in (
+            lambda: r.units(-4),
+            lambda: r.units("sm__cycles_active.sum", launch=-4),
+            lambda: r.per_sm("sm__cycles_active.sum", range_idx=-4),
+            lambda: r.samples(-4),
+            lambda: r.floors(-4),
+        ):
+            try:
+                fn()
+                raise AssertionError("Expected IndexError for out-of-bounds negative range_idx=-4")
+            except IndexError:
+                pass
+
+        # Missing positive range ID still raises FileNotFoundError for units()/samples()
+        for fn in (lambda: r.units(2), lambda: r.samples(2)):
+            try:
+                fn()
+                raise AssertionError("Expected FileNotFoundError for missing positive range_idx=2")
+            except FileNotFoundError:
+                pass
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -2299,4 +2378,5 @@ if __name__ == "__main__":
     test_issue43_multiprocess_hash_resolution_and_func_at_roles()
     test_issue44_hbm_bw_floors_nonneg_pc_base_and_hotblocks()
     test_issue45_flush_l2_each_range_cli_and_env()
+    test_issue46_negative_range_idx_units_per_sm_samples()
     print("ALL argus-core unit tests PASSED!")
