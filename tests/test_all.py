@@ -1784,6 +1784,142 @@ def test_issue40_floors_kernel_filter():
             pass
 
 
+def test_issue42_multimodule_truncated_st_size_and_inline_pc_roles():
+    """Issue #42: multi-module PyTorch+cubin per-range PC attribution with truncated st_size + inline --pc-roles."""
+    import sys as _sys
+
+    with tempfile.TemporaryDirectory() as td:
+        aten_fn = "_ZN2at6native38distribution_elementwise_grid_stride_kernelEv"
+        kmin_fn = "kmin"
+        base_aten = 0x7F1000000000
+        base_kmin = 0x7F2000000000  # separate cuModuleLoadData VA
+
+        # Build SASS: ATen small kernel (0x0000..0x0200) + kmin 6,616-inst cubin (0x0000..0x19d40)
+        sass_lines = [
+            "\tcode for sm_100a",
+            f"\t\tFunction : {aten_fn}",
+            "        /*0000*/                   IMAD R0, R0, R1, RZ ;",
+            "        /*0010*/                   FADD R2, R2, 1 ;",
+            "        /*0100*/                   STG.E [R4], R2 ;",
+            "        /*0110*/                   EXIT ;",
+            f"\t\tFunction : {kmin_fn}",
+        ]
+        # Representative kmin instructions spanning 0x0000 .. 0x19d40 (including truncated prefix <=0x130 & deep hot loop >0x130)
+        for off in (0x0000, 0x0010, 0x0020, 0x0100, 0x0130, 0x0400, 0x4800, 0x9000, 0x12000, 0x19d40):
+            op = "BAR.SYNC 0x0" if off in (0x4800, 0x12000) else "FFMA R9, R2, R5, 1"
+            sass_lines.append(f"        /*{off:04x}*/                   {op} ;")
+            if off == 0x4800:
+                sass_lines.append("        /*4810*/                   IMAD R1, R1, R2, R3 ;")
+            elif off == 0x12000:
+                sass_lines.append("        /*12010*/                   IMAD R1, R1, R2, R3 ;")
+        sass_txt = "\n".join(sass_lines) + "\n"
+
+        # Range 0: ATen setup kernel (2 packets = 6 samples, small offsets 0x0000, 0x0100)
+        pkts_r0 = (
+            _make_pma_pkt(1064, _enc_sm100(base_aten + 0x0000, 8, 0, 1) + _enc_sm100(base_aten + 0x0100, 8, 1, 1) + _enc_sm100(base_aten + 0x0100, 8, 2, 1))
+            + _make_pma_pkt(1110, _enc_sm100(base_aten + 0x0000, 8, 0, 1) + _enc_sm100(base_aten + 0x0010, 6, 1, 1) + _enc_sm100(base_aten + 0x0100, 8, 2, 1))
+        )
+        # Range 1 & Range 2: kmin launches with prefix samples <= 0x130 AND deep samples at 0x4810 / 0x9000 / 0x12010 / 0x19d40
+        pkts_r1 = (
+            _make_pma_pkt(1064, _enc_sm100(base_kmin + 0x0010, 6, 0, 1) + _enc_sm100(base_kmin + 0x0130, 8, 3, 1) + _enc_sm100(base_kmin + 0x4810, 2, 4, 1))
+            + _make_pma_pkt(1064, _enc_sm100(base_kmin + 0x9000, 8, 5, 1) + _enc_sm100(base_kmin + 0x12010, 2, 8, 1) + _enc_sm100(base_kmin + 0x19d40, 8, 10, 1))
+        )
+        pkts_r2 = (
+            _make_pma_pkt(1110, _enc_sm100(base_kmin + 0x4810, 2, 1, 1) + _enc_sm100(base_kmin + 0x9000, 8, 9, 1) + _enc_sm100(base_kmin + 0x12010, 2, 11, 1))
+        )
+        b0 = len(pkts_r0)
+        b1 = b0 + len(pkts_r1)
+        b2 = b1 + len(pkts_r2)
+
+        def _populate_dir(d: Path, with_ioctl: bool) -> None:
+            d.mkdir()
+            (d / "sass.txt").write_text(sass_txt)
+            (d / "cap_pma.bin").write_bytes(pkts_r0 + pkts_r1 + pkts_r2)
+            # ATen r0 CSV
+            (d / "cap_pc_r0.csv").write_text(
+                "pc_offset,reason,samples,crc,func\n"
+                f"0,long_scoreboard,2,1,{aten_fn}\n"
+                f"16,wait,1,1,{aten_fn}\n"
+                f"256,long_scoreboard,3,1,{aten_fn}\n"
+            )
+            # kmin r1 & r2 CSVs: TRUNCATED at ELF st_size = 0x140 (only <= 0x130 reported by CUPTI!)
+            (d / "cap_pc_r1.csv").write_text(
+                "pc_offset,reason,samples,crc,func\n"
+                f"16,wait,1,2,{kmin_fn}\n"
+                f"304,long_scoreboard,1,2,{kmin_fn}\n"
+            )
+            (d / "cap_pc_r2.csv").write_text("pc_offset,reason,samples,crc,func\n")
+            (d / "cap_launches.jsonl").write_text(
+                json.dumps({"kind": "pc", "range": 0, "kernel": aten_fn, "samples": 6}) + "\n"
+                + json.dumps({"kind": "pc", "range": 1, "kernel": kmin_fn, "samples": 6}) + "\n"
+                + json.dumps({"kind": "pc", "range": 2, "kernel": kmin_fn, "samples": 3}) + "\n"
+            )
+            if with_ioctl:
+                (d / "cap_ioctl.log").write_text(
+                    "TAP start pid=1234\n"
+                    "MARK gate=1 range=-1 period=8 total=0 dumped=0\n"
+                    "MARK start range=0 period=8 total=0 dumped=0\n"
+                    f"MARK stop range=0 period=8 total=6 dumped={b0}\n"
+                    f"MARK start range=1 period=8 total=0 dumped={b0}\n"
+                    f"MARK stop range=1 period=8 total=6 dumped={b1}\n"
+                    f"MARK start range=2 period=8 total=0 dumped={b1}\n"
+                    f"MARK stop range=2 period=8 total=3 dumped={b2}\n"
+                    f"END dumped={b2}\n"
+                )
+
+        # Test BOTH with cap_ioctl.log (exact per-range slicing) AND without cap_ioctl.log (VA-cluster fallback)
+        for label, with_ioctl in (("with_ioctl", True), ("va_fallback", False)):
+            d = Path(td) / label
+            _populate_dir(d, with_ioctl=with_ioctl)
+            r = argus.open(d, tag="cap")
+            by_fn = {row["func"]: row["n"] for row in r.sql("SELECT func, SUM(samples) AS n FROM pc_agg GROUP BY func")}
+            assert by_fn == {aten_fn: 6, kmin_fn: 9}, f"{label}: misattributed funcs {by_fn}"
+            # Verify ALL kmin PCs > 0x130 (0x4810, 0x9000, 0x12010, 0x19d40) are calibrated and join to kmin SASS!
+            k_offs = sorted(row["pc_offset"] for row in r.sql(f"SELECT DISTINCT pc_offset FROM pc_agg WHERE func='{kmin_fn}'"))
+            assert k_offs == [0x0010, 0x0130, 0x4810, 0x9000, 0x12010, 0x19d40], f"{label}: bad kmin offsets {k_offs}"
+            a_offs = sorted(row["pc_offset"] for row in r.sql(f"SELECT DISTINCT pc_offset FROM pc_agg WHERE func='{aten_fn}'"))
+            assert a_offs == [0x0000, 0x0010, 0x0100], f"{label}: bad ATen offsets {a_offs}"
+            # pc_sass joins cleanly with zero raw pc materialization
+            ps = r.sql(f"SELECT pc_hex, samples, inst FROM pc_sass WHERE func='{kmin_fn}'")
+            assert sum(x["samples"] for x in ps) == 9
+            assert all(x["inst"] for x in ps), f"{label}: missing SASS inst join {ps}"
+            assert r._pc_cache is None and "pc" not in r._loaded_tables
+            # Raw `pc` table matches `pc_agg` identically
+            raw_by_fn = {row["func"]: row["n"] for row in r.sql("SELECT func, COUNT(*) AS n FROM pc GROUP BY func")}
+            assert raw_by_fn == {aten_fn: 6, kmin_fn: 9}, f"{label}: raw pc mismatch {raw_by_fn}"
+
+        # Test Enhancement 2: inline --pc-roles specs (warp-slot ranges AND PC-offset ranges)
+        d_roles = Path(td) / "with_ioctl"
+        r_w = argus.open(d_roles, tag="cap")
+        r_w.set_pc_roles("0-7:D,8-11:ML")
+        role_tot = {
+            row["role"]: row["n"]
+            for row in r_w.sql(f"SELECT role, SUM(samples) AS n FROM pc_agg WHERE func='{kmin_fn}' GROUP BY role")
+        }
+        # kmin warps in r1+r2: D (0..7) = warps 0,3,4,5,1 -> 5 samples; ML (8..11) = warps 8,10,9,11 -> 4 samples
+        assert role_tot == {"D": 5, "ML": 4}, f"warp role_tot mismatch: {role_tot}"
+        # Reverse order "D:0-7,ML:8-11" and explicit w-prefix "w0-7:D,w8-11:ML"
+        for spec in ("D:0-7,ML:8-11", "w0-7:D,w8-11:ML"):
+            r_w.set_pc_roles(spec)
+            rt2 = {row["role"]: row["n"] for row in r_w.sql(f"SELECT role, SUM(samples) AS n FROM pc_agg WHERE func='{kmin_fn}' GROUP BY role")}
+            assert rt2 == {"D": 5, "ML": 4}, f"{spec}: {rt2}"
+        # Inline hex PC-offset spec
+        r_w.set_pc_roles("0x0000-0x0200:Prologue,0x4000-0x20000:MainLoop")
+        pc_rt = {row["role"]: row["n"] for row in r_w.sql(f"SELECT role, SUM(samples) AS n FROM pc_agg WHERE func='{kmin_fn}' GROUP BY role")}
+        assert pc_rt == {"Prologue": 2, "MainLoop": 7}, f"pc inline role mismatch: {pc_rt}"
+        # Verify capture(..., pc_roles="0-7:D,8-11:ML") writes pc_roles.json directly with no warning
+        cap_out = Path(td) / "cap_inline_roles"
+        argus.capture(
+            [_sys.executable, "-c", "pass"],
+            cap_out, mode="rm", pc_roles="0-7:D,8-11:ML", dump_sass=False, lock_path="",
+        )
+        saved_roles = json.loads((cap_out / "pc_roles.json").read_text())
+        assert saved_roles == [
+            {"name": "D", "warp_start": 0, "warp_end": 7},
+            {"name": "ML", "warp_start": 8, "warp_end": 11},
+        ]
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -1813,4 +1949,5 @@ if __name__ == "__main__":
     test_issue38_prefer_lts_read_for_l2_star_ratio_at_mc_mode_0()
     test_issue39_xbar_write_rate_and_pc_sass_views()
     test_issue40_floors_kernel_filter()
+    test_issue42_multimodule_truncated_st_size_and_inline_pc_roles()
     print("ALL argus-core unit tests PASSED!")

@@ -10,7 +10,7 @@ import struct
 from pathlib import Path
 from typing import Any
 import numpy as np
-from .pma import decode_pma, decode_pma_agg, raw_pma_packets
+from .pma import decode_pma, decode_pma_agg, parse_pma_range_slices, raw_pma_packets
 from .lopdata import decode_units_bin, decode_lopdata_xor, stack_unit_series, UnitSeries
 
 _SASS_RE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(.+?)\s*;(?:\s*/\*\s*0x([0-9a-fA-F]+)\s*\*/)?")
@@ -151,26 +151,99 @@ class Run:
         p = self.dir / f"{self.tag}_pma.bin"
         return raw_pma_packets(p) if p.exists() else np.empty((0, 32), dtype=np.uint8)
 
-    def _pc_decode_inputs(self) -> tuple[Path, list[Path], str, list[dict[str, Any]], set[int] | None]:
+    def _pc_decode_inputs(self) -> tuple[
+        Path,
+        list[Path],
+        str,
+        list[dict[str, Any]],
+        set[int] | None,
+        list[tuple[int, int, int, str]] | None,
+        dict[int, Path],
+        list[dict[str, Any]],
+        list[tuple[str, int, list[Path]]] | None,
+    ]:
         p = self.dir / f"{self.tag}_pma.bin"
         csvs = _sorted_range_files(list(self.dir.glob(f"{self.tag}_pc_r*.csv")))
-        kernel = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
-        sass_rows = self.sass()
-        if kernel and sass_rows:
-            matched_rows = [r for r in sass_rows if kernel in r["func"]]
-            use_rows = matched_rows if matched_rows else sass_rows
+        csv_by_range = {_range_num(cf): cf for cf in csvs}
+        pc_launches = [r for r in self.launches() if r.get("kind") == "pc"]
+
+        # Resolve per-range kernel names (prefer launches.jsonl; fallback to CSV dominant func if '?')
+        range_to_kernel: dict[int, str] = {}
+        kernel_samples: dict[str, int] = {}
+        kernel_csvs: dict[str, list[Path]] = {}
+        for r in pc_launches:
+            rid = int(r.get("range", 0))
+            kn = str(r.get("kernel", "") or "")
+            if (not kn or kn == "?") and rid in csv_by_range:
+                kn = self._csv_dominant_func(csv_by_range[rid])
+            if kn:
+                range_to_kernel[rid] = kn
+                kernel_samples[kn] = kernel_samples.get(kn, 0) + int(r.get("samples", 0) or 0)
+                if rid in csv_by_range:
+                    kernel_csvs.setdefault(kn, []).append(csv_by_range[rid])
+
+        # Prefer explicit --kernel filter, else dominant (most-sampled) PC kernel — never blindly launches[0]
+        meta_k = str(self._meta.get("kernel", "") or "")
+        if meta_k and kernel_samples:
+            matched_k = [k for k in kernel_samples if meta_k in k]
+            kernel = max(matched_k, key=lambda k: kernel_samples[k]) if matched_k else meta_k
+        elif kernel_samples:
+            kernel = max(kernel_samples.keys(), key=lambda k: kernel_samples[k])
         else:
-            use_rows = sass_rows
+            kernel = next((r.get("kernel", "") for r in pc_launches if r.get("kernel")), "")
+
+        all_sass_rows = self.sass()
+        if kernel and all_sass_rows:
+            exact_rows = [r for r in all_sass_rows if r["func"] == kernel]
+            matched_rows = exact_rows if exact_rows else [r for r in all_sass_rows if kernel in r["func"]]
+            use_rows = matched_rows if matched_rows else all_sass_rows
+        else:
+            use_rows = all_sass_rows
         sass_offs: set[int] | None = {r["pc_offset"] for r in use_rows} if use_rows else None
-        return p, csvs, kernel, use_rows, sass_offs
+
+        range_slices: list[tuple[int, int, int, str]] | None = None
+        ioctl_p = self.dir / f"{self.tag}_ioctl.log"
+        if p.exists() and ioctl_p.exists():
+            raw_sl = parse_pma_range_slices(ioctl_p, p.stat().st_size)
+            if raw_sl:
+                range_slices = [
+                    (rid, s0, s1, range_to_kernel.get(rid, kernel))
+                    for rid, s0, s1 in raw_sl
+                ]
+
+        launches_kernels: list[tuple[str, int, list[Path]]] | None = None
+        if len(kernel_samples) >= 2:
+            launches_kernels = [
+                (kn, samp, kernel_csvs.get(kn, []))
+                for kn, samp in sorted(kernel_samples.items(), key=lambda kv: -kv[1])
+            ]
+
+        return p, csvs, kernel, use_rows, sass_offs, range_slices, csv_by_range, all_sass_rows, launches_kernels
+
+    @staticmethod
+    def _csv_dominant_func(csv_path: Path) -> str:
+        counts: dict[str, int] = {}
+        try:
+            with csv_path.open(newline="") as f:
+                for row in csv.DictReader(f):
+                    fn = (row.get("func") or "").strip()
+                    if fn and fn != "?":
+                        counts[fn] = counts.get(fn, 0) + int(row.get("samples", 1) or 1)
+        except OSError:
+            return ""
+        return max(counts.keys(), key=lambda k: counts[k]) if counts else ""
 
     def pc(self) -> np.ndarray:
-        """Return exact joint PC samples structured array (sm_id, gpc, tpc, warp, seq, pc, pc_offset, stall_key, not_issued)."""
+        """Return exact joint PC samples structured array (sm_id, gpc, tpc, warp, seq, pc, pc_offset, stall_key, not_issued, func_id)."""
         if self._pc_cache is None:
-            p, csvs, kernel, use_rows, sass_offs = self._pc_decode_inputs()
+            p, csvs, kernel, use_rows, sass_offs, r_sl, csv_by_r, all_sr, lk = self._pc_decode_inputs()
             self._pc_cache = (
-                decode_pma(p, arch=self.arch, cupti_csv=csvs or None,
-                           kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None)
+                decode_pma(
+                    p, arch=self.arch, cupti_csv=csvs or None,
+                    kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None,
+                    range_slices=r_sl, cupti_csv_by_range=csv_by_r,
+                    all_sass_rows=all_sr or None, launches_kernels=lk,
+                )
                 if p.exists() else (np.empty(0), {}, {})
             )
         return self._pc_cache[0]
@@ -178,10 +251,14 @@ class Run:
     def pc_agg(self) -> np.ndarray:
         """Return stream-aggregated PC samples structured array without materializing the raw per-sample array."""
         if self._pc_agg_cache is None:
-            p, csvs, kernel, use_rows, sass_offs = self._pc_decode_inputs()
+            p, csvs, kernel, use_rows, sass_offs, r_sl, csv_by_r, all_sr, lk = self._pc_decode_inputs()
             self._pc_agg_cache = (
-                decode_pma_agg(p, arch=self.arch, cupti_csv=csvs or None,
-                               kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None)
+                decode_pma_agg(
+                    p, arch=self.arch, cupti_csv=csvs or None,
+                    kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None,
+                    range_slices=r_sl, cupti_csv_by_range=csv_by_r,
+                    all_sass_rows=all_sr or None, launches_kernels=lk,
+                )
                 if p.exists() else (np.empty(0), {}, {}, 0)
             )
         return self._pc_agg_cache[0]
@@ -200,7 +277,7 @@ class Run:
             if self._pc_agg_cache is None:
                 self.pc_agg()
             raw_topo = self._pc_agg_cache[1] if self._pc_agg_cache else {}
-        base = dict(raw_topo) if raw_topo else {}
+        base = {k: v for k, v in raw_topo.items() if not k.startswith("_")} if raw_topo else {}
         if not base:
             return base
         active_sms = int(base.get("num_sms", 0))
@@ -458,23 +535,87 @@ class Run:
                 return vals[:, np.asarray(src, dtype=np.intp)] / 2.0
         return np.repeat(vals / 2.0, 2, axis=1)
 
+    _INLINE_ROLE_RANGE_RE = re.compile(
+        r"^(?P<w>[wW])?(?P<lo>0[xX][0-9a-fA-F]+|\d+)(?:\s*(?:-|\.\.)\s*(?P<w2>[wW])?(?P<hi>0[xX][0-9a-fA-F]+|\d+))?$"
+    )
+
     @staticmethod
     def _is_scalar_pc(v: Any) -> bool:
         return (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, str)
 
     @classmethod
+    def _parse_inline_roles(cls, spec: str) -> list[dict[str, Any]]:
+        """Parse inline role specs like `'0-7:D,8-11:ML'` (warp slots) or `'0x0250-0x2140:D,0x4750-0x6040:M'` (PC offsets)."""
+        s = spec.strip()
+        if not s:
+            raise ValueError("Empty inline role spec")
+        out: list[dict[str, Any]] = []
+        for raw_tok in re.split(r"[,;]", s):
+            tok = raw_tok.strip()
+            if not tok:
+                continue
+            if ":" not in tok:
+                raise ValueError(f"Invalid inline role token {tok!r}; expected '<range>:<role>' or '<role>:<range>'")
+            left, right = tok.split(":", 1)
+            ls, rs = left.strip(), right.strip()
+            ml = cls._INLINE_ROLE_RANGE_RE.match(ls)
+            mr = cls._INLINE_ROLE_RANGE_RE.match(rs)
+            if ml and rs:
+                rm, rname = ml, rs
+            elif mr and ls:
+                rm, rname = mr, ls
+            else:
+                raise ValueError(f"Invalid inline role token {tok!r}; expected '<range>:<role>' or '<role>:<range>'")
+            lo_s = rm.group("lo")
+            hi_s = rm.group("hi") or lo_s
+            has_w = bool(rm.group("w") or rm.group("w2"))
+            has_hex = lo_s.lower().startswith("0x") or hi_s.lower().startswith("0x")
+            lo = int(lo_s, 0)
+            hi = int(hi_s, 0)
+            if lo > hi:
+                raise ValueError(f"Role {rname!r} range start {lo} > end {hi}")
+            is_warp = has_w or (
+                not has_hex
+                and 0 <= lo <= hi < 64
+                and not (hi >= 16 and (lo % 16 == 0) and (hi % 16 == 0))
+            )
+            if is_warp:
+                out.append({"name": rname, "warp_start": lo, "warp_end": hi})
+            else:
+                out.append({"name": rname, "pc_start": lo, "pc_end": hi})
+        if not out:
+            raise ValueError(f"No role intervals found in {spec!r}")
+        return out
+
+    @classmethod
     def _normalize_roles(cls, roles: Any) -> list[dict[str, Any]]:
-        """Normalize PC-role specs (file path, dict of single/multi intervals, or list of dicts) into role dicts."""
-        if isinstance(roles, (str, Path)):
-            roles = json.loads(Path(roles).read_text())
+        """Normalize PC/warp-role specs (file path, inline spec/JSON, dict of single/multi intervals, or list of dicts)."""
+        if isinstance(roles, Path):
+            roles = json.loads(roles.read_text())
+        elif isinstance(roles, str):
+            st = roles.strip()
+            p = Path(roles)
+            if p.is_file():
+                roles = json.loads(p.read_text())
+            elif st.startswith("{") or st.startswith("["):
+                roles = json.loads(st)
+            else:
+                return cls._parse_inline_roles(st)
 
         def _append_interval(out: list[dict[str, Any]], name: str, iv: Any, default_func: str = "") -> None:
             if isinstance(iv, dict):
+                ws = iv.get("warp_start")
+                we = iv.get("warp_end")
                 ps = iv.get("pc_start", iv.get("start"))
                 pe = iv.get("pc_end", iv.get("end"))
-                if ps is None or pe is None:
-                    raise ValueError(f"Role {name!r} dict must contain pc_start/pc_end (or start/end), got {iv!r}")
-                item: dict[str, Any] = {"name": name, "pc_start": ps, "pc_end": pe}
+                if ws is not None and we is not None:
+                    item: dict[str, Any] = {"name": name, "warp_start": int(ws), "warp_end": int(we)}
+                elif ps is not None and pe is not None:
+                    item = {"name": name, "pc_start": ps, "pc_end": pe}
+                else:
+                    raise ValueError(
+                        f"Role {name!r} dict must contain pc_start/pc_end (or start/end) or warp_start/warp_end, got {iv!r}"
+                    )
                 fn = iv.get("func", default_func)
                 if fn:
                     item["func"] = str(fn)
@@ -521,18 +662,19 @@ class Run:
                 else:
                     _append_interval(norm, nm, item, default_func=fn)
         else:
-            raise TypeError(f"roles must be dict, list[dict], or JSON path, got {type(roles).__name__}")
+            raise TypeError(f"roles must be dict, list[dict], inline spec, or JSON path, got {type(roles).__name__}")
         return norm
 
     def set_pc_roles(self, roles: dict[str, Any] | list[dict[str, Any]] | str | Path) -> "Run":
-        """Register PC-offset role intervals to populate `pc.role`, `pc_agg.role`, and the `roles` SQL table.
+        """Register PC-offset or warp-slot role intervals to populate `pc.role`, `pc_agg.role`, and the `roles` SQL table.
 
         Accepts:
+        - Inline spec string: `'0-7:D,8-11:ML'` (warp slots) or `'0x0250-0x2140:D,0x4750-0x6040:M'` (PC offsets)
         - `dict[str, list[(pc_start, pc_end)]]`: multiple disjoint intervals per role, e.g.:
           `r.set_pc_roles({'D': [(0x0250, 0x2140), (0x21d0, 0x4480)], 'M': [(0x4750, 0x6040)], 'L': [(0x6040, 0x7000)]})`
         - `dict[str, (pc_start, pc_end[, func])]`: single interval per role
-        - `list[dict]`: `[{"name": ..., "pc_start": ..., "pc_end": ...[, "func": ...]}]`
-        - `str | Path`: path to a JSON file in any of the above formats (or wrapped in `{"roles": ...}` / `{"regions": ...}`)
+        - `list[dict]`: `[{"name": ..., "pc_start": ..., "pc_end": ...}]` or `[{"name": ..., "warp_start": ..., "warp_end": ...}]`
+        - `str | Path`: path to a JSON file in any of the above formats (or inline JSON string)
         """
         self._roles_override = self._normalize_roles(roles)
         if self._db is not None:
@@ -1155,7 +1297,7 @@ class Run:
             "launches": self.launches(),
             "raw_pma_packets": raw_pkts,
             "pc_samples": pc_n,
-            "topology": {k: v for k, v in self.topology().items() if not k.startswith("unit_to_")},
+            "topology": {k: v for k, v in self.topology().items() if not k.startswith(("unit_to_", "_"))},
             "sample_rows": int(len(next(iter(s.values()), []))) if s else 0,
             "sample_metrics": [k for k in s.keys() if k not in ("idx", "range", "t_start_ns", "t_end_ns")],
             "requested_metrics": list(mstat.get("requested_metrics", [])),
@@ -1177,20 +1319,57 @@ class Run:
         """Alias for `meta()`, symmetric with the `argus info <dir>` CLI command."""
         return self.meta()
 
+    def _pc_func_names(self) -> list[str]:
+        if self._pc_cache is not None:
+            return list(self._pc_cache[1].get("_func_names") or [])
+        if self._pc_agg_cache is not None:
+            return list(self._pc_agg_cache[1].get("_func_names") or [])
+        return []
+
     def _pc_off_to_fn(self) -> tuple[dict[int, str], str]:
         off_to_fn: dict[int, str] = {}
-        for cf in sorted(self.dir.glob(f"{self.tag}_pc_r*.csv")):
+        # Prefer dominant (most-sampled) kernel as default fallback, never blindly launches[0]
+        k_samples: dict[str, int] = {}
+        for r in self.launches():
+            if r.get("kind") == "pc" and r.get("kernel"):
+                kn = str(r["kernel"])
+                k_samples[kn] = k_samples.get(kn, 0) + int(r.get("samples", 0) or 0)
+        def_fn = max(k_samples.keys(), key=lambda k: k_samples[k]) if k_samples else ""
+        for cf in _sorted_range_files(list(self.dir.glob(f"{self.tag}_pc_r*.csv"))):
             with cf.open(newline="") as f:
                 for row in csv.DictReader(f):
                     fn = row.get("func", "")
                     if fn and fn != "?":
-                        off_to_fn.setdefault(int(row["pc_offset"]), fn)
-        def_fn = next((r.get("kernel", "") for r in self.launches() if r.get("kind") == "pc" and r.get("kernel")), "")
+                        off = int(row["pc_offset"])
+                        if off not in off_to_fn or (def_fn and fn == def_fn):
+                            off_to_fn[off] = fn
         if not def_fn:
             uniq = set(off_to_fn.values())
             if len(uniq) == 1:
                 def_fn = next(iter(uniq))
         return off_to_fn, def_fn
+
+    def _pc_funcs_for_rows(self, arr: np.ndarray, off_list: list[int]) -> Any:
+        """Resolve exact per-row `func` names using per-range `func_id` when available, else CSV fallback."""
+        fnames = self._pc_func_names()
+        if fnames and "func_id" in arr.dtype.names:
+            fids = arr["func_id"]
+            if len(fids) == 0:
+                return []
+            if bool(np.all(fids >= 0)):
+                if len(fnames) == 1:
+                    return itertools.repeat(fnames[0])
+                return [fnames[int(fid)] for fid in fids.tolist()]
+            off_to_fn, def_fn = self._pc_off_to_fn()
+            return [
+                fnames[int(fid)] if fid >= 0 else off_to_fn.get(o, def_fn)
+                for fid, o in zip(fids.tolist(), off_list)
+            ]
+        off_to_fn, def_fn = self._pc_off_to_fn()
+        uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
+        if not off_to_fn or (len(uniq_fns) == 1):
+            return itertools.repeat(next(iter(uniq_fns), def_fn))
+        return [off_to_fn.get(o, def_fn) for o in off_list]
 
     def _raw_roles(self) -> list[dict[str, Any]]:
         if self._roles_override is not None:
@@ -1209,39 +1388,90 @@ class Run:
                 return raw if isinstance(raw, list) else []
         return []
 
-    def _role_ranges(self) -> list[tuple[str, int, int, str, bool]]:
-        """Parse `label_roles(...)` or `manifest['roles']` PC ranges into (name, pc_start, pc_end, func, inclusive_end)."""
+    def _role_ranges(self) -> tuple[list[tuple[str, int, int, str, bool]], list[tuple[str, int, int, str]]]:
+        """Parse `set_pc_roles(...)` / `manifest['roles']` into (pc_ranges, warp_ranges)."""
         raw = self._raw_roles()
         if not raw:
-            return []
-        parsed: list[tuple[str, int, int, str]] = []
+            return [], []
+        pc_parsed: list[tuple[str, int, int, str]] = []
+        warp_parsed: list[tuple[str, int, int, str]] = []
         for r in raw:
-            if not isinstance(r, dict) or "pc_start" not in r or "pc_end" not in r:
+            if not isinstance(r, dict):
                 continue
-            ps = int(r["pc_start"], 0) if isinstance(r["pc_start"], str) else int(r["pc_start"])
-            pe = int(r["pc_end"], 0) if isinstance(r["pc_end"], str) else int(r["pc_end"])
-            parsed.append((str(r.get("name", "")), ps, pe, str(r.get("func", ""))))
-        starts = {ps for _, ps, _, _ in parsed}
-        return [(nm, ps, pe, fn, pe not in starts) for nm, ps, pe, fn in parsed]
+            nm = str(r.get("name", ""))
+            fn = str(r.get("func", ""))
+            if "warp_start" in r and "warp_end" in r and r["warp_start"] is not None and r["warp_end"] is not None:
+                ws = int(r["warp_start"], 0) if isinstance(r["warp_start"], str) else int(r["warp_start"])
+                we = int(r["warp_end"], 0) if isinstance(r["warp_end"], str) else int(r["warp_end"])
+                warp_parsed.append((nm, ws, we, fn))
+            elif "pc_start" in r and "pc_end" in r and r["pc_start"] is not None and r["pc_end"] is not None:
+                ps = int(r["pc_start"], 0) if isinstance(r["pc_start"], str) else int(r["pc_start"])
+                pe = int(r["pc_end"], 0) if isinstance(r["pc_end"], str) else int(r["pc_end"])
+                pc_parsed.append((nm, ps, pe, fn))
+        starts = {ps for _, ps, _, _ in pc_parsed}
+        pc_ranges = [(nm, ps, pe, fn, pe not in starts) for nm, ps, pe, fn in pc_parsed]
+        return pc_ranges, warp_parsed
 
-    def _map_roles(self, offsets: list[int], funcs: Any) -> Any:
-        ranges = self._role_ranges()
-        if not ranges:
+    def _map_roles(self, offsets: list[int], funcs: Any, warps: list[int] | None = None) -> Any:
+        pc_ranges, warp_ranges = self._role_ranges()
+        if not pc_ranges and not warp_ranges:
             return itertools.repeat("")
-        cache: dict[tuple[int, str], str] = {}
-        out: list[str] = []
-        for off, fn in zip(offsets, funcs):
-            key = (off, fn)
-            hit = cache.get(key)
+        if warp_ranges and not pc_ranges and warps is not None:
+            wcache: dict[tuple[int, str], str] = {}
+            out: list[str] = []
+            for wp, fn in zip(warps, funcs):
+                key = (wp, fn)
+                hit = wcache.get(key)
+                if hit is None:
+                    hit = ""
+                    for nm, ws, we, rfn in warp_ranges:
+                        if rfn and rfn not in fn:
+                            continue
+                        if ws <= wp <= we:
+                            hit = nm
+                            break
+                    wcache[key] = hit
+                out.append(hit)
+            return out
+        if pc_ranges and not warp_ranges:
+            cache: dict[tuple[int, str], str] = {}
+            out = []
+            for off, fn in zip(offsets, funcs):
+                key = (off, fn)
+                hit = cache.get(key)
+                if hit is None:
+                    hit = ""
+                    for nm, ps, pe, rfn, incl in pc_ranges:
+                        if rfn and rfn not in fn:
+                            continue
+                        if (ps <= off <= pe) if incl else (ps <= off < pe):
+                            hit = nm
+                            break
+                    cache[key] = hit
+                out.append(hit)
+            return out
+        mcache: dict[tuple[int, int, str], str] = {}
+        out = []
+        w_iter = warps if warps is not None else itertools.repeat(-1)
+        for off, wp, fn in zip(offsets, w_iter, funcs):
+            key3 = (off, wp, fn)
+            hit = mcache.get(key3)
             if hit is None:
                 hit = ""
-                for nm, ps, pe, rfn, incl in ranges:
+                for nm, ps, pe, rfn, incl in pc_ranges:
                     if rfn and rfn not in fn:
                         continue
                     if (ps <= off <= pe) if incl else (ps <= off < pe):
                         hit = nm
                         break
-                cache[key] = hit
+                if not hit and wp >= 0:
+                    for nm, ws, we, rfn in warp_ranges:
+                        if rfn and rfn not in fn:
+                            continue
+                        if ws <= wp <= we:
+                            hit = nm
+                            break
+                mcache[key3] = hit
             out.append(hit)
         return out
 
@@ -1282,8 +1512,6 @@ class Run:
         elif name == "pc":
             pc = self.pc()
             km = self.stall_keymap()
-            off_to_fn, def_fn = self._pc_off_to_fn()
-            uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
             con.execute(
                 "CREATE TABLE IF NOT EXISTS pc(sm_id INT, slot INT, die INT, unit INT, gpc INT, tpc INT, seq INT, pkt_idx INT, "
                 "pc INT, pc_offset INT, warp INT, smsp INT, stall_key INT, stall TEXT, not_issued INT, func TEXT, role TEXT)"
@@ -1292,20 +1520,23 @@ class Run:
             if len(pc):
                 sk_list = pc["stall_key"].tolist()
                 off_list = pc["pc_offset"].tolist()
+                warp_list = pc["warp"].tolist()
                 stalls = [km.get(k, f"k{k}") for k in sk_list]
-                if not off_to_fn or (len(uniq_fns) == 1):
-                    single_fn = next(iter(uniq_fns), def_fn)
-                    funcs: Any = itertools.repeat(single_fn)
+                funcs = self._pc_funcs_for_rows(pc, off_list)
+                if isinstance(funcs, itertools.repeat):
+                    single_fn = next(iter(funcs))
+                    funcs = itertools.repeat(single_fn)
+                    fn_for_roles: Any = itertools.repeat(single_fn)
                 else:
-                    funcs = [off_to_fn.get(o, def_fn) for o in off_list]
-                roles = self._map_roles(off_list, funcs)
+                    fn_for_roles = funcs
+                roles = self._map_roles(off_list, fn_for_roles, warps=warp_list)
                 with con:
                     con.executemany(
                         "INSERT INTO pc VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         zip(
                             pc["sm_id"].tolist(), pc["slot"].tolist(), pc["die"].tolist(), pc["unit"].tolist(),
                             pc["gpc"].tolist(), pc["tpc"].tolist(), pc["seq"].tolist(), pc["pkt_idx"].tolist(),
-                            pc["pc"].tolist(), off_list, pc["warp"].tolist(), pc["smsp"].tolist(),
+                            pc["pc"].tolist(), off_list, warp_list, pc["smsp"].tolist(),
                             sk_list, stalls, pc["not_issued"].tolist(), funcs, roles,
                         ),
                     )
@@ -1313,7 +1544,6 @@ class Run:
         elif name == "pc_agg":
             u_pc = self.pc_agg()
             km = self.stall_keymap()
-            off_to_fn, def_fn = self._pc_off_to_fn()
             con.execute(
                 "CREATE TABLE IF NOT EXISTS pc_agg(sm_id INT, slot INT, die INT, warp INT, func TEXT, "
                 "pc_offset INT, stall_key INT, stall TEXT, not_issued INT, samples INT, role TEXT)"
@@ -1322,19 +1552,22 @@ class Run:
             if len(u_pc):
                 u_sk = u_pc["stall_key"].tolist()
                 u_off = u_pc["pc_offset"].tolist()
+                u_warp = u_pc["warp"].tolist()
                 u_stalls = [km.get(k, f"k{k}") for k in u_sk]
-                uniq_fns = set(off_to_fn.values()) | ({def_fn} if def_fn else set())
-                if not off_to_fn or (len(uniq_fns) == 1):
-                    u_funcs: Any = itertools.repeat(next(iter(uniq_fns), def_fn))
+                u_funcs = self._pc_funcs_for_rows(u_pc, u_off)
+                if isinstance(u_funcs, itertools.repeat):
+                    single_fn = next(iter(u_funcs))
+                    u_funcs = itertools.repeat(single_fn)
+                    u_fn_for_roles: Any = itertools.repeat(single_fn)
                 else:
-                    u_funcs = [off_to_fn.get(o, def_fn) for o in u_off]
-                u_roles = self._map_roles(u_off, u_funcs)
+                    u_fn_for_roles = u_funcs
+                u_roles = self._map_roles(u_off, u_fn_for_roles, warps=u_warp)
                 with con:
                     con.executemany(
                         "INSERT INTO pc_agg VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         zip(
                             u_pc["sm_id"].tolist(), u_pc["slot"].tolist(), u_pc["die"].tolist(),
-                            u_pc["warp"].tolist(), u_funcs, u_off, u_sk, u_stalls,
+                            u_warp, u_funcs, u_off, u_sk, u_stalls,
                             u_pc["not_issued"].tolist(), u_pc["samples"].tolist(), u_roles,
                         ),
                     )

@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--rm-regops", default=None, help='Inline RM writes: "0xOFF=0xVAL,..."')
     p_c.add_argument("--manifest", default=None, help="Optional JSON manifest (copied after capture)")
     p_c.add_argument("--op-marks", default=None, help="Optional ArgusOpMark binary/CSV dump (copied after capture)")
-    p_c.add_argument("--pc-roles", default=None, help="Optional PC-offset role intervals JSON (copied as pc_roles.json after capture)")
+    p_c.add_argument("--pc-roles", default=None, help='Optional role JSON path or inline spec (e.g. "0-7:D,8-11:ML" or "0x0250-0x2140:D,0x4750-0x6040:M")')
     p_c.add_argument("--cubin", action="append", default=[], help="Extra .cubin/.fatbin/.so path for SASS dump (repeatable)")
     p_c.add_argument("--lock", default="/tmp/argus.lock", help="System-wide flock path (empty to disable)")
     p_c.add_argument("--retries", type=int, default=3, help="Auto-retry count on void 0-sample captures")
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     p_s.add_argument("dir")
     p_s.add_argument("query")
     p_s.add_argument("--arch", default="auto")
-    p_s.add_argument("--pc-roles", default=None, help="Optional PC-offset role intervals JSON to apply before querying")
+    p_s.add_argument("--pc-roles", default=None, help='Optional role JSON path or inline spec (e.g. "0-7:D,8-11:ML" or "0x0250-0x2140:D,0x4750-0x6040:M")')
 
     args = ap.parse_args(argv)
     if args.cmd == "build":

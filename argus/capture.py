@@ -587,13 +587,19 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
     if pc_roles:
         prp = Path(pc_roles).resolve()
         pr_dst = (out_dir / "pc_roles.json").resolve()
-        if prp.exists():
+        if prp.is_file():
             extra_chown_files.append(prp)
             if prp != pr_dst:
                 shutil.copy2(prp, pr_dst)
         else:
-            import sys
-            print(f"[argus] warning: --pc-roles {pc_roles!r} not found after capture", file=sys.stderr)
+            from .run import Run as _Run
+            try:
+                norm_roles = _Run._normalize_roles(str(pc_roles))
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                import sys
+                print(f"[argus] warning: --pc-roles {pc_roles!r} not found after capture", file=sys.stderr)
+            else:
+                pr_dst.write_text(json.dumps(norm_roles, indent=2) + "\n")
 
     kernel_filter = str(kwargs.get("kernel", "") or "")
     if dump_sass:

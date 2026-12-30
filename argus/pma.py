@@ -8,6 +8,7 @@ from __future__ import annotations
 import collections
 import csv
 import ctypes
+import re
 from pathlib import Path
 import numpy as np
 
@@ -42,6 +43,7 @@ PC_DTYPE = np.dtype([
     ("smsp", np.int8),
     ("stall_key", np.uint8),
     ("not_issued", np.uint8),
+    ("func_id", np.int32),
 ])
 
 PC_AGG_DTYPE = np.dtype([
@@ -58,7 +60,67 @@ PC_AGG_DTYPE = np.dtype([
     ("stall_key", np.uint8),
     ("not_issued", np.uint8),
     ("samples", np.uint64),
+    ("func_id", np.int32),
 ])
+
+_MARK_SLICE_RE = re.compile(r"^MARK\s+(start|stop)\s+range=(\d+)\b.*\bdumped=(\d+)\b")
+
+
+def parse_pma_range_slices(ioctl_log_path: str | Path, pma_size: int) -> list[tuple[int, int, int]]:
+    """Parse per-range PMA byte slices `[(range_idx, b_start, b_end), ...]` from `*_ioctl.log`.
+
+    `argus_pc.cpp` + `argus_tap.c` bracket every sampled launch with `MARK start range=R ... dumped=B0`
+    and `MARK stop range=R ... dumped=B1` (with `tap_on` gated strictly inside `[start, stop)`), so each
+    32-byte-aligned `[B0, B1)` span contains exclusively range `R`'s PMA hardware packets.
+    """
+    p = Path(ioctl_log_path)
+    if not p.exists() or pma_size < 32:
+        return []
+    slices: list[tuple[int, int, int]] = []
+    cur_range: int | None = None
+    cur_start = 0
+    proc_base = 0
+    last_dumped = 0
+    seen_tap = False
+    try:
+        text = p.read_text(errors="replace")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        if line.startswith("TAP start "):
+            if seen_tap:
+                proc_base += last_dumped
+                last_dumped = 0
+                cur_range = None
+            seen_tap = True
+            continue
+        if line.startswith("END dumped="):
+            try:
+                last_dumped = max(last_dumped, int(line.split("=", 1)[1].strip()))
+            except ValueError:
+                pass
+            cur_range = None
+            continue
+        m = _MARK_SLICE_RE.match(line)
+        if not m:
+            continue
+        kind = m.group(1)
+        rid = int(m.group(2))
+        dumped = int(m.group(3))
+        if dumped > last_dumped:
+            last_dumped = dumped
+        abs_off = proc_base + dumped
+        if kind == "start":
+            cur_range = rid
+            cur_start = abs_off
+        elif kind == "stop":
+            if cur_range == rid and abs_off > cur_start:
+                s0 = (min(cur_start, pma_size) // 32) * 32
+                s1 = (min(abs_off, pma_size) // 32) * 32
+                if s1 > s0:
+                    slices.append((rid, s0, s1))
+            cur_range = None
+    return slices
 
 # Verified architectural PMA SM unit layouts:
 #   gpc = (unit - base) // stride
@@ -427,7 +489,7 @@ def _calibrate_pc_base(
     # 1. CUPTI (raw_pc - cupti_offset) pairs
     if cupti_counts:
         top_idx = np.argsort(counts)[::-1][:12]
-        early_n = 32 if cupti_truncated else 8
+        early_n = 64 if cupti_truncated else 8
         raw_cands = list(dict.fromkeys(
             [int(uniq_pcs[i]) for i in top_idx]
             + [int(p) for p in uniq_pcs[:early_n]]
@@ -436,7 +498,7 @@ def _calibrate_pc_base(
         ))
         cup_cands = list(dict.fromkeys(
             [c for c, _ in sorted(cupti_counts.items(), key=lambda kv: -kv[1])[:12]]
-            + sorted(cupti_counts.keys())[: (16 if cupti_truncated else 8)]
+            + sorted(cupti_counts.keys())[: (24 if cupti_truncated else 8)]
         ))
         for r_pc in raw_cands:
             for c_off in cup_cands:
@@ -448,8 +510,9 @@ def _calibrate_pc_base(
             a_offs = sorted(sass_anchors[sname])
             if not a_offs or not anchor_pma[sname]:
                 continue
-            for r_pc, _ in anchor_pma[sname][:4]:
-                for a_off in a_offs[:128]:
+            max_pma_a = 4 if len(a_offs) <= 128 else 2
+            for r_pc, _ in anchor_pma[sname][:max_pma_a]:
+                for a_off in a_offs[:512]:
                     _add_cand(r_pc - a_off)
 
     # 3. 16 B-aligned prologue-skip sweep below cluster_starts when SASS stall anchors can disambiguate delta
@@ -589,6 +652,164 @@ def _calibrate_pc_base(
     return best[0]
 
 
+def _filter_sass_rows_for_kernel(
+    all_sass_rows: list[dict] | None,
+    kernel_name: str,
+) -> tuple[list[dict] | None, set[int] | None]:
+    """Return SASS rows and pc_offset set belonging strictly to `kernel_name` (or `(None, None)` if absent)."""
+    if not all_sass_rows or not kernel_name:
+        return None, None
+    exact = [r for r in all_sass_rows if str(r.get("func", "")) == kernel_name]
+    matched = exact if exact else [r for r in all_sass_rows if kernel_name in str(r.get("func", ""))]
+    if not matched:
+        return None, None
+    return matched, {int(r["pc_offset"]) for r in matched}
+
+
+def _split_va_clusters(pcs: np.ndarray, gap: int = 0x100000) -> list[tuple[int, int]]:
+    """Return sorted disjoint `[lo_pc, hi_pc]` VA intervals separated by at least `gap` bytes (default 1 MiB)."""
+    if len(pcs) == 0:
+        return []
+    up = np.unique(pcs)
+    if len(up) <= 1:
+        v = int(up[0])
+        return [(v, v)]
+    splits = np.flatnonzero(np.diff(up) >= gap) + 1
+    if len(splits) == 0:
+        return [(int(up[0]), int(up[-1]))]
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [len(up)]))
+    return [(int(up[s]), int(up[e - 1])) for s, e in zip(starts.tolist(), ends.tolist())]
+
+
+def _calibrate_group_offsets(
+    pcs: np.ndarray,
+    stalls: np.ndarray,
+    km: dict[int, str],
+    cupti_counts: dict[int, int],
+    cupti_stalls: dict[tuple[int, str], int],
+    sass_rows: list[dict] | None,
+    sass_offs: set[int] | None,
+    weights: np.ndarray | None = None,
+) -> np.ndarray:
+    """Calibrate `(pc - base)` offsets for a single kernel group, splitting distant VA reloads if present."""
+    if len(pcs) == 0:
+        return np.empty(0, dtype=np.int64)
+    clusters = _split_va_clusters(pcs)
+    if len(clusters) == 1:
+        base = _calibrate_pc_base(
+            pcs, cupti_counts, sass_offsets=sass_offs,
+            stalls=stalls, keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
+            weights=weights,
+        )
+        return pcs.astype(np.int64) - int(base)
+    out = np.empty(len(pcs), dtype=np.int64)
+    for lo, hi in clusters:
+        cm = (pcs >= lo) & (pcs <= hi)
+        base = _calibrate_pc_base(
+            pcs[cm], cupti_counts, sass_offsets=sass_offs,
+            stalls=stalls[cm], keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
+            weights=weights[cm] if weights is not None else None,
+        )
+        out[cm] = pcs[cm].astype(np.int64) - int(base)
+    return out
+
+
+def _calibrate_va_clusters_fallback(
+    pcs: np.ndarray,
+    stalls: np.ndarray,
+    km: dict[int, str],
+    launches_kernels: list[tuple[str, int, list[Path]]],
+    all_sass_rows: list[dict] | None,
+    weights: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
+    """Match distant VA clusters (`>= 1 MiB` apart) to kernels when `*_ioctl.log` range slices are unavailable."""
+    clusters = _split_va_clusters(pcs)
+    if len(clusters) < 2 or len(launches_kernels) < 2:
+        return None
+    func_names = [kn for kn, _, _ in launches_kernels]
+    k_meta: list[tuple[str, int, dict[int, int], dict[tuple[int, str], int], list[dict] | None, set[int] | None]] = []
+    for kn, l_samp, csv_list in launches_kernels:
+        cc, cs = _load_cupti_pc_data(csv_list, kernel=kn)
+        sr, so = _filter_sass_rows_for_kernel(all_sass_rows, kn)
+        k_meta.append((kn, l_samp, cc, cs, sr, so))
+
+    pc_offsets = np.empty(len(pcs), dtype=np.int64)
+    func_ids = np.full(len(pcs), -1, dtype=np.int32)
+    for lo, hi in clusters:
+        cm = (pcs >= lo) & (pcs <= hi)
+        c_pcs = pcs[cm]
+        c_st = stalls[cm]
+        c_w = weights[cm] if weights is not None else None
+        c_tot = int(c_w.sum()) if c_w is not None else int(len(c_pcs))
+        c_span = hi - lo
+
+        best_score = (-1.0, -1.0, -1.0)
+        best_gid = 0
+        best_base = lo
+        for gid, (kn, l_samp, cc, cs, sr, so) in enumerate(k_meta):
+            base = _calibrate_pc_base(
+                c_pcs, cc, sass_offsets=so,
+                stalls=c_st, keymap=km, cupti_stalls=cs, sass_rows=sr,
+                weights=c_w,
+            )
+            offs = c_pcs.astype(np.int64) - int(base)
+            # Fraction of cluster samples that land inside kernel's SASS disassembly span
+            if so:
+                max_so = max(so)
+                in_sass_mask = (offs >= 0) & (offs <= max_so) & np.isin(offs, list(so))
+                sass_frac = (float(c_w[in_sass_mask].sum()) / c_tot) if (c_w is not None and c_tot > 0) else (float(in_sass_mask.mean()) if len(offs) else 0.0)
+                span_ok = 1.0 if c_span <= max_so + 0x100 else 0.0
+            else:
+                sass_frac = 0.0
+                span_ok = 0.5
+            # Fraction of CUPTI offsets hit
+            if cc:
+                u_offs = set(offs.tolist())
+                cup_hit = sum(1 for o in cc if o in u_offs) / len(cc)
+            else:
+                cup_hit = 0.0
+            # Sample-count closeness (especially decisive when ELF st_size truncated CUPTI CSV)
+            if l_samp > 0 and c_tot > 0:
+                cnt_sim = min(c_tot, l_samp) / max(c_tot, l_samp)
+            else:
+                cnt_sim = 0.0
+            score = (round(sass_frac * 1000 + span_ok * 400 + cup_hit * 500 + cnt_sim * 600), sass_frac, cnt_sim)
+            if score > best_score:
+                best_score = score
+                best_gid = gid
+                best_base = base
+        pc_offsets[cm] = c_pcs.astype(np.int64) - int(best_base)
+        func_ids[cm] = best_gid
+    return pc_offsets, func_ids, func_names
+
+
+def _prepare_slice_groups(
+    range_slices: list[tuple[int, int, int, str]] | None,
+) -> tuple[list[tuple[int, int, int]], list[str], dict[int, list[int]]]:
+    """Convert `[(range_idx, b_start, b_end, kernel_name), ...]` into compact slice groups."""
+    if not range_slices:
+        return [], [], {}
+    name_to_gid: dict[str, int] = {}
+    func_names: list[str] = []
+    group_rids: dict[int, list[int]] = {}
+    grouped_slices: list[tuple[int, int, int]] = []
+    for rid, s0, s1, kn in range_slices:
+        if s1 <= s0:
+            continue
+        k = kn or ""
+        gid = name_to_gid.get(k)
+        if gid is None:
+            gid = len(func_names)
+            name_to_gid[k] = gid
+            func_names.append(k)
+            group_rids[gid] = []
+        if rid not in group_rids[gid]:
+            group_rids[gid].append(rid)
+        grouped_slices.append((s0, s1, gid))
+    return grouped_slices, func_names, group_rids
+
+
 def decode_pma(
     pma_path: str | Path,
     arch: str = "auto",
@@ -596,13 +817,66 @@ def decode_pma(
     kernel: str = "",
     sass_offsets: set[int] | None = None,
     sass_rows: list[dict] | None = None,
+    *,
+    range_slices: list[tuple[int, int, int, str]] | None = None,
+    cupti_csv_by_range: dict[int, Path] | None = None,
+    all_sass_rows: list[dict] | None = None,
+    launches_kernels: list[tuple[str, int, list[Path]]] | None = None,
 ) -> tuple[np.ndarray, dict, dict[int, str]]:
     """Decode raw PMA packets into a structured PC_DTYPE array, topology dict, and stall keymap.
 
     arch: "sm_90", "sm_100", "sm_120", or "auto" (distinguishes sm_120 vs sm_90/100 from b8 bits).
+    When `range_slices` (`[(range_idx, b_start, b_end, kernel_name), ...]`) is supplied from `*_ioctl.log`,
+    each launch's PMA packets are reassembled and base-calibrated strictly against that launch's kernel,
+    eliminating multi-module cross-attribution even when a cubin has a truncated ELF `.symtab` `st_size`.
     """
     pkts = raw_pma_packets(pma_path)
-    recs, units, seqs, pkt_idxs = _extract_9b_records(pkts)
+    grouped_slices, func_names, group_rids = _prepare_slice_groups(range_slices)
+
+    if grouped_slices:
+        rec_parts: list[np.ndarray] = []
+        unit_parts: list[np.ndarray] = []
+        seq_parts: list[np.ndarray] = []
+        pkt_parts: list[np.ndarray] = []
+        gid_parts: list[np.ndarray] = []
+        unit_seq_off: dict[int, int] = {}
+        n_pkts = len(pkts)
+        for s0, s1, gid in grouped_slices:
+            p0 = s0 // 32
+            p1 = min(s1 // 32, n_pkts)
+            if p1 <= p0:
+                continue
+            r_s, u_s, sq_s, pi_s = _extract_9b_records(pkts[p0:p1])
+            if len(r_s) == 0:
+                continue
+            # Preserve monotonic per-unit seq across slices
+            for u_val in np.unique(u_s).tolist():
+                um = (u_s == u_val)
+                prev = unit_seq_off.get(u_val, 0)
+                if prev:
+                    sq_s[um] += prev
+                unit_seq_off[u_val] = prev + int(np.count_nonzero(um))
+            rec_parts.append(r_s)
+            unit_parts.append(u_s)
+            seq_parts.append(sq_s)
+            pkt_parts.append(pi_s + np.int32(p0))
+            gid_parts.append(np.full(len(r_s), gid, dtype=np.int32))
+        if rec_parts:
+            recs = np.vstack(rec_parts)
+            units = np.concatenate(unit_parts)
+            seqs = np.concatenate(seq_parts)
+            pkt_idxs = np.concatenate(pkt_parts)
+            func_ids = np.concatenate(gid_parts)
+        else:
+            recs = np.empty((0, 9), np.uint8)
+            units = np.empty(0, np.uint16)
+            seqs = np.empty(0, np.int32)
+            pkt_idxs = np.empty(0, np.int32)
+            func_ids = np.empty(0, np.int32)
+    else:
+        recs, units, seqs, pkt_idxs = _extract_9b_records(pkts)
+        func_ids = np.full(len(recs), -1, dtype=np.int32)
+
     n = len(recs)
     if n == 0:
         topo = infer_topology(units, arch=arch)
@@ -637,11 +911,39 @@ def decode_pma(
         not_issued = ((b8 >> 6) & 1).astype(np.uint8)
 
     km = KEYMAPS.get(arch, SM100_KEYMAP)
-    cupti_counts, cupti_stalls = _load_cupti_pc_data(cupti_csv, kernel=kernel)
-    base = _calibrate_pc_base(
-        pc, cupti_counts, sass_offsets=sass_offsets,
-        stalls=stall, keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
-    )
+    if grouped_slices:
+        pc_offset = np.empty(n, dtype=np.int64)
+        csv_map = cupti_csv_by_range or {}
+        sr_pool = all_sass_rows if all_sass_rows is not None else sass_rows
+        for gid, g_kn in enumerate(func_names):
+            gm = (func_ids == gid)
+            if not np.any(gm):
+                continue
+            g_csvs = [csv_map[r] for r in group_rids.get(gid, []) if r in csv_map]
+            g_cc, g_cs = _load_cupti_pc_data(g_csvs or cupti_csv, kernel=g_kn)
+            g_sr, g_so = _filter_sass_rows_for_kernel(sr_pool, g_kn)
+            pc_offset[gm] = _calibrate_group_offsets(
+                pc[gm], stall[gm], km, g_cc, g_cs, g_sr, g_so,
+            )
+        topo["_func_names"] = list(func_names)
+    else:
+        va_res = (
+            _calibrate_va_clusters_fallback(
+                pc, stall, km, launches_kernels,
+                all_sass_rows if all_sass_rows is not None else sass_rows,
+            )
+            if launches_kernels else None
+        )
+        if va_res is not None:
+            pc_offset, func_ids, va_fnames = va_res
+            topo["_func_names"] = list(va_fnames)
+        else:
+            cupti_counts, cupti_stalls = _load_cupti_pc_data(cupti_csv, kernel=kernel)
+            base = _calibrate_pc_base(
+                pc, cupti_counts, sass_offsets=sass_offsets,
+                stalls=stall, keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
+            )
+            pc_offset = pc.astype(np.int64) - int(base)
 
     out = np.empty(n, dtype=PC_DTYPE)
     u2sm = topo["unit_to_sm"]
@@ -670,11 +972,12 @@ def decode_pma(
     out["seq"] = seqs
     out["pkt_idx"] = pkt_idxs
     out["pc"] = pc
-    out["pc_offset"] = pc.astype(np.int64) - int(base)
+    out["pc_offset"] = pc_offset
     out["warp"] = warp
     out["smsp"] = smsp
     out["stall_key"] = stall
     out["not_issued"] = not_issued
+    out["func_id"] = func_ids
     return out, topo, KEYMAPS.get(arch, SM100_KEYMAP)
 
 
@@ -706,6 +1009,27 @@ def _load_pma_c_lib() -> ctypes.CDLL | None:
             ctypes.POINTER(ctypes.c_int),
         ]
         lib.argus_pma_aggregate.restype = ctypes.c_int
+        if hasattr(lib, "argus_pma_aggregate_slices"):
+            lib.argus_pma_aggregate_slices.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint64)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint64)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint16)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_int8)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.argus_pma_aggregate_slices.restype = ctypes.c_int
         lib.argus_pma_free.argtypes = [ctypes.c_void_p]
         lib.argus_pma_free.restype = None
         _PMA_C_LIB = lib
@@ -715,9 +1039,15 @@ def _load_pma_c_lib() -> ctypes.CDLL | None:
         return None
 
 
-def _agg_from_c(pma_path: Path, arch: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, bool] | None:
+def _agg_from_c(
+    pma_path: Path,
+    arch: str,
+    grouped_slices: list[tuple[int, int, int]] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, bool] | None:
     lib = _load_pma_c_lib()
     if lib is None:
+        return None
+    if grouped_slices and not hasattr(lib, "argus_pma_aggregate_slices"):
         return None
     arch_mode = 2 if arch == "sm_120" else (1 if arch in ("sm_90", "sm_100") else 0)
     p_pc = ctypes.POINTER(ctypes.c_uint64)()
@@ -727,16 +1057,34 @@ def _agg_from_c(pma_path: Path, arch: str) -> tuple[np.ndarray, np.ndarray, np.n
     p_smsp = ctypes.POINTER(ctypes.c_int8)()
     p_stall = ctypes.POINTER(ctypes.c_uint8)()
     p_ni = ctypes.POINTER(ctypes.c_uint8)()
+    p_grp = ctypes.POINTER(ctypes.c_int32)()
     n_rows = ctypes.c_size_t(0)
     tot_samples = ctypes.c_uint64(0)
     is_sm120 = ctypes.c_int(0)
-    rc = lib.argus_pma_aggregate(
-        str(pma_path).encode(),
-        arch_mode,
-        ctypes.byref(p_pc), ctypes.byref(p_cnt), ctypes.byref(p_unit),
-        ctypes.byref(p_warp), ctypes.byref(p_smsp), ctypes.byref(p_stall), ctypes.byref(p_ni),
-        ctypes.byref(n_rows), ctypes.byref(tot_samples), ctypes.byref(is_sm120),
-    )
+    if grouped_slices:
+        s_starts = np.asarray([s[0] for s in grouped_slices], dtype=np.uint64)
+        s_ends = np.asarray([s[1] for s in grouped_slices], dtype=np.uint64)
+        s_grps = np.asarray([s[2] for s in grouped_slices], dtype=np.int32)
+        rc = lib.argus_pma_aggregate_slices(
+            str(pma_path).encode(),
+            arch_mode,
+            s_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            s_ends.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            s_grps.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            len(grouped_slices),
+            ctypes.byref(p_pc), ctypes.byref(p_cnt), ctypes.byref(p_unit),
+            ctypes.byref(p_warp), ctypes.byref(p_smsp), ctypes.byref(p_stall), ctypes.byref(p_ni),
+            ctypes.byref(p_grp),
+            ctypes.byref(n_rows), ctypes.byref(tot_samples), ctypes.byref(is_sm120),
+        )
+    else:
+        rc = lib.argus_pma_aggregate(
+            str(pma_path).encode(),
+            arch_mode,
+            ctypes.byref(p_pc), ctypes.byref(p_cnt), ctypes.byref(p_unit),
+            ctypes.byref(p_warp), ctypes.byref(p_smsp), ctypes.byref(p_stall), ctypes.byref(p_ni),
+            ctypes.byref(n_rows), ctypes.byref(tot_samples), ctypes.byref(is_sm120),
+        )
     if rc != 0:
         return None
     try:
@@ -745,7 +1093,7 @@ def _agg_from_c(pma_path: Path, arch: str) -> tuple[np.ndarray, np.ndarray, np.n
             return (
                 np.empty(0, np.uint64), np.empty(0, np.uint64), np.empty(0, np.uint16),
                 np.empty(0, np.uint8), np.empty(0, np.int8), np.empty(0, np.uint8),
-                np.empty(0, np.uint8), 0, bool(is_sm120.value),
+                np.empty(0, np.uint8), np.empty(0, np.int32), 0, bool(is_sm120.value),
             )
         pcs = np.ctypeslib.as_array(p_pc, shape=(n,)).copy()
         cnts = np.ctypeslib.as_array(p_cnt, shape=(n,)).copy()
@@ -754,9 +1102,10 @@ def _agg_from_c(pma_path: Path, arch: str) -> tuple[np.ndarray, np.ndarray, np.n
         smsps = np.ctypeslib.as_array(p_smsp, shape=(n,)).copy()
         stalls = np.ctypeslib.as_array(p_stall, shape=(n,)).copy()
         nis = np.ctypeslib.as_array(p_ni, shape=(n,)).copy()
-        return pcs, cnts, units, warps, smsps, stalls, nis, int(tot_samples.value), bool(is_sm120.value)
+        grps = np.ctypeslib.as_array(p_grp, shape=(n,)).copy() if (grouped_slices and p_grp) else np.full(n, -1, dtype=np.int32)
+        return pcs, cnts, units, warps, smsps, stalls, nis, grps, int(tot_samples.value), bool(is_sm120.value)
     finally:
-        for ptr in (p_pc, p_cnt, p_unit, p_warp, p_smsp, p_stall, p_ni):
+        for ptr in (p_pc, p_cnt, p_unit, p_warp, p_smsp, p_stall, p_ni, p_grp):
             if ptr:
                 lib.argus_pma_free(ctypes.cast(ptr, ctypes.c_void_p))
 
@@ -769,18 +1118,23 @@ def decode_pma_agg(
     sass_offsets: set[int] | None = None,
     sass_rows: list[dict] | None = None,
     *,
+    range_slices: list[tuple[int, int, int, str]] | None = None,
+    cupti_csv_by_range: dict[int, Path] | None = None,
+    all_sass_rows: list[dict] | None = None,
+    launches_kernels: list[tuple[str, int, list[Path]]] | None = None,
     _use_c: bool = True,
 ) -> tuple[np.ndarray, dict, dict[int, str], int]:
-    """Stream-aggregate raw PMA packets directly into unique (unit, warp, smsp, pc, stall_key, not_issued, samples).
+    """Stream-aggregate raw PMA packets directly into unique (func_id, unit, warp, smsp, pc, stall_key, not_issued, samples).
 
     Uses the C99 streaming accelerator (`libargus_pma.so`) when built (<0.2 s and <32 MB RAM on 50M+ samples),
     falling back transparently to pure NumPy otherwise. Produces bit-identical pc_agg counts, pc_base
     calibration, topology, and keymap to `decode_pma()`.
     """
     p = Path(pma_path)
-    c_res = _agg_from_c(p, arch) if _use_c else None
+    grouped_slices, func_names, group_rids = _prepare_slice_groups(range_slices)
+    c_res = _agg_from_c(p, arch, grouped_slices=grouped_slices or None) if _use_c else None
     if c_res is not None:
-        pcs, cnts, units, warps, smsps, stalls, nis, total_samples, is_sm120 = c_res
+        pcs, cnts, units, warps, smsps, stalls, nis, func_ids, total_samples, is_sm120 = c_res
         if len(pcs) == 0:
             topo = infer_topology(units, arch=arch)
             return np.empty(0, dtype=PC_AGG_DTYPE), topo, KEYMAPS.get(arch, SM100_KEYMAP), 0
@@ -793,13 +1147,42 @@ def decode_pma_agg(
                 eff_arch = matched[0] if (matched and matched[0] in ("sm_100", "sm_90")) else "sm_100"
         topo = infer_topology(units, arch=eff_arch)
         km = KEYMAPS.get(eff_arch, SM100_KEYMAP)
-        cupti_counts, cupti_stalls = _load_cupti_pc_data(cupti_csv, kernel=kernel)
-        base = _calibrate_pc_base(
-            pcs, cupti_counts, sass_offsets=sass_offsets,
-            stalls=stalls, keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
-            weights=cnts,
-        )
         n = len(pcs)
+        if grouped_slices:
+            pc_offset = np.empty(n, dtype=np.int64)
+            csv_map = cupti_csv_by_range or {}
+            sr_pool = all_sass_rows if all_sass_rows is not None else sass_rows
+            for gid, g_kn in enumerate(func_names):
+                gm = (func_ids == gid)
+                if not np.any(gm):
+                    continue
+                g_csvs = [csv_map[r] for r in group_rids.get(gid, []) if r in csv_map]
+                g_cc, g_cs = _load_cupti_pc_data(g_csvs or cupti_csv, kernel=g_kn)
+                g_sr, g_so = _filter_sass_rows_for_kernel(sr_pool, g_kn)
+                pc_offset[gm] = _calibrate_group_offsets(
+                    pcs[gm], stalls[gm], km, g_cc, g_cs, g_sr, g_so, weights=cnts[gm],
+                )
+            topo["_func_names"] = list(func_names)
+        else:
+            va_res = (
+                _calibrate_va_clusters_fallback(
+                    pcs, stalls, km, launches_kernels,
+                    all_sass_rows if all_sass_rows is not None else sass_rows,
+                    weights=cnts,
+                )
+                if launches_kernels else None
+            )
+            if va_res is not None:
+                pc_offset, func_ids, va_fnames = va_res
+                topo["_func_names"] = list(va_fnames)
+            else:
+                cupti_counts, cupti_stalls = _load_cupti_pc_data(cupti_csv, kernel=kernel)
+                base = _calibrate_pc_base(
+                    pcs, cupti_counts, sass_offsets=sass_offsets,
+                    stalls=stalls, keymap=km, cupti_stalls=cupti_stalls, sass_rows=sass_rows,
+                    weights=cnts,
+                )
+                pc_offset = pcs.astype(np.int64) - int(base)
         out = np.empty(n, dtype=PC_AGG_DTYPE)
         u2sm = topo["unit_to_sm"]
         u2slot = topo["unit_to_slot"]
@@ -825,18 +1208,21 @@ def decode_pma_agg(
         out["gpc"] = lut_gpc[units]
         out["tpc"] = lut_tpc[units]
         out["pc"] = pcs
-        out["pc_offset"] = pcs.astype(np.int64) - int(base)
+        out["pc_offset"] = pc_offset
         out["warp"] = warps
         out["smsp"] = smsps
         out["stall_key"] = stalls
         out["not_issued"] = nis
         out["samples"] = cnts
+        out["func_id"] = func_ids
         return out, topo, km, total_samples
 
     # Pure-NumPy fallback when libargus_pma.so is not built
     pc, topo, km = decode_pma(
         p, arch=arch, cupti_csv=cupti_csv, kernel=kernel,
         sass_offsets=sass_offsets, sass_rows=sass_rows,
+        range_slices=range_slices, cupti_csv_by_range=cupti_csv_by_range,
+        all_sass_rows=all_sass_rows, launches_kernels=launches_kernels,
     )
     total_samples = int(len(pc))
     if total_samples == 0:
@@ -846,9 +1232,12 @@ def decode_pma_agg(
     wp_a = pc["warp"]
     sk_a = pc["stall_key"]
     ni_a = pc["not_issued"]
+    fid_a = pc["func_id"]
     off_min = int(off_a.min())
     off_span = int(off_a.max()) - off_min
-    if off_span < (1 << 40) and int(sm_a.min()) >= 0 and int(sm_a.max()) < 1024:
+    fid_min = int(fid_a.min())
+    fid_max = int(fid_a.max())
+    if fid_min == fid_max and off_span < (1 << 40) and int(sm_a.min()) >= 0 and int(sm_a.max()) < 1024:
         keys = (
             ((off_a - off_min).astype(np.uint64) << np.uint64(23))
             | (sm_a.astype(np.uint64) << np.uint64(13))
@@ -859,10 +1248,11 @@ def decode_pma_agg(
         _, first_idx, counts = np.unique(keys, return_index=True, return_counts=True)
     else:
         key_dt = np.dtype([
-            ("sm_id", np.int16), ("warp", np.uint8), ("pc_offset", np.int64),
-            ("stall_key", np.uint8), ("not_issued", np.uint8),
+            ("func_id", np.int32), ("sm_id", np.int16), ("warp", np.uint8),
+            ("pc_offset", np.int64), ("stall_key", np.uint8), ("not_issued", np.uint8),
         ])
         karr = np.empty(total_samples, dtype=key_dt)
+        karr["func_id"] = fid_a
         karr["sm_id"] = sm_a
         karr["warp"] = wp_a
         karr["pc_offset"] = off_a
@@ -871,7 +1261,7 @@ def decode_pma_agg(
         _, first_idx, counts = np.unique(karr, return_index=True, return_counts=True)
     u_pc = pc[first_idx]
     out = np.empty(len(u_pc), dtype=PC_AGG_DTYPE)
-    for col in ("sm_id", "slot", "die", "unit", "gpc", "tpc", "pc", "pc_offset", "warp", "smsp", "stall_key", "not_issued"):
+    for col in ("sm_id", "slot", "die", "unit", "gpc", "tpc", "pc", "pc_offset", "warp", "smsp", "stall_key", "not_issued", "func_id"):
         out[col] = u_pc[col]
     out["samples"] = counts.astype(np.uint64)
     return out, topo, km, total_samples
