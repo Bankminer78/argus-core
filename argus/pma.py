@@ -515,15 +515,21 @@ def _calibrate_pc_base(
                 for a_off in a_offs[:512]:
                     _add_cand(r_pc - a_off)
 
-    # 3. 16 B-aligned prologue-skip sweep below cluster_starts when SASS stall anchors can disambiguate delta
-    if sass_offsets and has_sass_anchors:
-        sweep = min(0x1000, max_sass + 1)
-        for delta in range(0, sweep, 0x10):
-            _add_cand(pc_min - delta)
-        for cs in cluster_starts[:6]:
-            cs_al = cs & ~0x7F
-            for delta in range(0, min(0x800, max_sass + 1), 0x80):
-                _add_cand(cs_al - delta)
+    # 3. 16 B-aligned prologue-skip sweep below cluster_starts when SASS stall anchors can disambiguate delta,
+    #    plus 128 B-aligned bases <= pc_min whenever sass_offsets is available.
+    if sass_offsets:
+        if has_sass_anchors:
+            sweep = min(0x1000, max_sass + 1)
+            for delta in range(0, sweep, 0x10):
+                _add_cand(pc_min - delta)
+        pc_min_al = pc_min & ~0x7F
+        for delta in range(0, min(0x800, max_sass + 1), 0x80):
+            _add_cand(pc_min_al - delta)
+        if has_sass_anchors:
+            for cs in cluster_starts[:6]:
+                cs_al = cs & ~0x7F
+                for delta in range(0, min(0x800, max_sass + 1), 0x80):
+                    _add_cand(cs_al - delta)
     for cs in cluster_starts:
         _add_cand(cs)
         _add_cand(cs & ~0x7F)
@@ -544,13 +550,19 @@ def _calibrate_pc_base(
     cum_counts = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
 
     # Score every candidate base
-    scored: list[tuple[int, int, float, float, float, float, float, int, int]] = []
+    scored: list[tuple[int, int, float, float, float, float, float, int, int, int, int]] = []
     max_c_hits = 0
     for base in cand_bases:
         lo_i = int(np.searchsorted(uniq_pcs, base, side="left"))
         in_range = total_samples - int(cum_counts[lo_i])
         if in_range * 2 < total_samples:
             continue
+        no_neg = 1 if lo_i == 0 else 0
+        neg_frac = ((total_samples - in_range) / total_samples) if total_samples > 0 else 0.0
+        # Penalize bases that push observed samples of this function to negative pc_offset (< 0),
+        # preventing truncated-CUPTI or hot-loop aliases from anchoring past START: (0x0000) while
+        # still allowing full-kernel CUPTI or out-of-span SASS evidence to skip preceding helper tails.
+        neg_pen = 0 if no_neg else ((650 if (cupti_truncated or not cupti_counts) else 400) + round(neg_frac * 1500))
         if cup_set:
             hi_i = int(np.searchsorted(uniq_pcs, base + cup_max, side="right"))
             win_tot = int(cum_counts[hi_i]) - int(cum_counts[lo_i])
@@ -598,7 +610,7 @@ def _calibrate_pc_base(
         c_hit_frac = (c_hits / n_cup) if n_cup > 0 else 0.0
         in_sass_frac = (in_sass / total_samples) if sass_offsets else 0.0
         aligned = 1 if (base & 0x7F) == 0 else 0
-        scored.append((base, c_hits, c_hit_frac, c_st_ov, c_pc_ov, s_anch, in_sass_frac, aligned, in_range))
+        scored.append((base, c_hits, c_hit_frac, c_st_ov, c_pc_ov, s_anch, in_sass_frac, aligned, in_range, no_neg, neg_pen))
 
     if not scored:
         return pc_min
@@ -618,35 +630,49 @@ def _calibrate_pc_base(
         best = max(
             scored,
             key=lambda x: (
-                round(x[6] * 1500) + round(x[5] * 1000) + round(x[2] * 800) + round(x[3] * 500) + round(x[4] * 500),
+                round(x[6] * 1500) + round(x[5] * 1200) + round(x[2] * 400) + round(x[3] * 500) + round(x[4] * 500) - x[10],
+                x[9],
                 x[1],
                 x[7],
                 x[8],
-                x[0],
+                -x[0],
             ),
         )
     elif max_c_hits >= 3:
         best = max(
             scored,
             key=lambda x: (
-                round(x[6] * 1500) + round(x[3] * 1000) + round(x[4] * 1000) + round(x[2] * 500) + round(x[5] * 500),
+                round(x[6] * 1500) + round(x[3] * 1000) + round(x[4] * 1000) + round(x[2] * 500) + round(x[5] * 500) - x[10],
+                x[9],
                 x[1],
                 x[7],
                 x[8],
-                x[0],
+                -x[0],
+            ),
+        )
+    elif cupti_truncated:
+        best = max(
+            scored,
+            key=lambda x: (
+                round(x[5] * 1000) + round(x[6] * 1000) + round(x[2] * 300) - x[10],
+                x[9],
+                x[1],
+                round(x[4] * 1000),
+                x[7],
+                x[8],
+                -x[0],
             ),
         )
     else:
         best = max(
             scored,
             key=lambda x: (
-                round(x[5] * 1000),
+                round(x[5] * 1000) + round(x[6] * 1000) + round(x[2] * 500) + round(x[3] * 1000) + round(x[4] * 1000) - x[10],
+                x[9],
                 x[1],
-                round(x[4] * 1000),
-                round(x[6] * 1000),
                 x[7],
                 x[8],
-                x[0],
+                -x[0],
             ),
         )
     return best[0]

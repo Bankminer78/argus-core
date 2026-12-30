@@ -65,7 +65,7 @@ s  = run.samples()              # dict[str, np.ndarray]: exact int64 idx/range/t
 u  = run.units()                # UnitSeries (dict-like, stacked across launches): run.units("dram__bytes_read.sum") supports .shape, [launch_idx], np.asarray(...) -> (T, 64) CUPTI-scaled bytes; .raw_values -> exact uint64 counts!
 tc_sm = run.per_sm("sm__pipe_tensor_cycles_active.sum")  # canonical (T, 148) float64 per-SM array (auto-normalizes 592-SMSP /4 and 74-TPC -> 148-SM!)
 el_sm = run.per_sm("sm__cycles_elapsed.sum")             # canonical (T, 148) float64 -> tc_sm / el_sm is direct per-SM Cycle MFU!
-f = run.floors()                                         # 3-floor summary dict for last range (supports kernel="kmin" exact/substring/regex filter, "all" / None / floors_all() for per-launch series, "sum" for Fwd+Bwd DAGs, "avg"/"median" with skip=1; plus run.range_indices(kernel="kmin"))
+f = run.floors()                                         # 3-floor summary dict for last range (incl. dram_read_tbs / dram_write_tbs / dram_total_tbs / dram_bytes_per_clk for 0-MMA bandwidth-bound kernels; supports kernel="kmin", "all" / None / floors_all(), "sum", "avg"/"median" with skip=1; plus run.range_indices(kernel="kmin"))
 # Note: cmfu_slowest_sm uses active_cycles_max_sm (CUPTI-boundary-free end-to-end Cycle MFU), whereas cmfu_elapsed includes CUPTI AutoRange prologue/epilogue idle serialization clocks (cupti_boundary_idle_cycles).
 # Note: l2_warm_entry=True flags warm-L2 entry (dram_read_bytes < 0.5 * d_star_bytes); pass `--flush-l2` to `argus capture` (or call `argus.flush_l2()` before `cudaProfilerStart()`) to scrub L2 (>=2x L2, min 256 MiB) for cold DRAM floor captures.
 run.set_pc_roles({"D": [(0x0250, 0x2140), (0x21d0, 0x4480)], "M": [(0x4750, 0x6040)], "L": [(0x6040, 0x7000)]})  # PC-range or warp-slot role mapping (or `--pc-roles "kmin@0-7:D,kmin@8-11:ML"` / `--pc-roles "0-7:D,8-11:ML"` / `--pc-roles regions.json`)
@@ -75,7 +75,7 @@ raw = run.raw_pma()             # untouched (N, 32) uint8 raw hardware packets
 #   sass(func, pc_offset, op, text, hex, ctl_hex, ctl_stall, ctl_yield, ctl_wb, ctl_rb, ctl_wait_mask)
 #     # sm_70..sm_120 64-bit control word: ctl_stall 0..15 (hi[44:41]), ctl_yield 1=yield/0=no-yield (hi[45]==0),
 #     # ctl_wb/ctl_rb 0..5=SB0..SB5 or -1=none (hi[48:46], hi[51:49]), ctl_wait_mask 0..63 (hi[57:52])
-#   pc_sass(func, pc_offset, pc_hex, role, stall, samples, pct_of_func, inst, ctl_stall, ctl_yield, ctl_wb, ctl_rb, ctl_wait_mask, op)  # built-in pre-joined view (also pc_sass_by_role with pct_of_role)
+#   pc_sass(func, pc_offset, pc_hex, role, stall, samples, pct_of_func, inst, ctl_stall, ctl_yield, ctl_wb, ctl_rb, ctl_wait_mask, op)  # built-in lazily materialized indexed table (also pc_sass_by_role with pct_of_role, and run.pc_hotblocks(role="D", block_bytes=512) for L1I footprint & 32 KB set-aliasing)
 #   pc_agg(sm_id, slot, die, warp, func, pc_offset, stall_key, stall, not_issued, samples, role)
 #   pc(sm_id, slot, die, unit, gpc, tpc, seq, pkt_idx, pc, pc_offset, warp, smsp, stall_key, stall, not_issued, func, role)
 #   samples(idx, range, t_start_ns, t_end_ns, <metric_cols...>)

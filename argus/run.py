@@ -705,7 +705,7 @@ class Run:
         if self._db is not None:
             for vw in ("pc_sass", "pc_sass_by_role"):
                 if vw in self._loaded_tables or vw in self._schema_tables:
-                    self._db.execute(f"DROP VIEW IF EXISTS {vw}")
+                    self._db.execute(f"DROP TABLE IF EXISTS {vw}")
                     self._loaded_tables.discard(vw)
                     self._schema_tables.discard(vw)
             for tbl in ("pc", "pc_agg", "roles"):
@@ -971,6 +971,19 @@ class Run:
                             agg_out["skew"] = 1.0 - active_sum / act_denom
                 if "xbar_read_bytes" in agg_out and active_sum is not None and active_sum > 0:
                     agg_out["xbar_bytes_per_clk_sm"] = agg_out["xbar_read_bytes"] / active_sum
+                sum_wall = agg_out.get("wall_us")
+                sum_dr = agg_out.get("dram_read_bytes")
+                sum_dw = agg_out.get("dram_write_bytes")
+                if sum_wall is not None and sum_wall > 0:
+                    if sum_dr is not None:
+                        agg_out["dram_read_tbs"] = sum_dr / (sum_wall * 1e6)
+                    if sum_dw is not None:
+                        agg_out["dram_write_tbs"] = sum_dw / (sum_wall * 1e6)
+                    if sum_dr is not None or sum_dw is not None:
+                        agg_out["dram_total_tbs"] = ((sum_dr or 0.0) + (sum_dw or 0.0)) / (sum_wall * 1e6)
+                sum_act_max = agg_out.get("active_cycles_max_sm")
+                if sum_act_max is not None and sum_act_max > 0 and (sum_dr is not None or sum_dw is not None):
+                    agg_out["dram_bytes_per_clk"] = ((sum_dr or 0.0) + (sum_dw or 0.0)) / sum_act_max
                 if "xbar_write_bytes" in agg_out:
                     for r in rows:
                         if "xbar_write_metric" in r:
@@ -1207,6 +1220,24 @@ class Run:
             out["dram_read_bytes"] = dram_rd
         if dram_wr is not None:
             out["dram_write_bytes"] = dram_wr
+        dur_us: float | None = out.get("wall_us") if (isinstance(out.get("wall_us"), (int, float)) and out["wall_us"] > 0) else None
+        if dur_us is None and u is not None and len(u.t_start_ns) and len(u.t_end_ns):
+            dt_ns = int(u.t_end_ns[-1]) - int(u.t_start_ns[0])
+            if dt_ns > 0:
+                dur_us = dt_ns / 1e3
+        if dur_us is None and "t_start_ns" in s and "t_end_ns" in s and len(s["t_start_ns"]):
+            dt_ns = int(s["t_end_ns"][-1]) - int(s["t_start_ns"][0])
+            if dt_ns > 0:
+                dur_us = dt_ns / 1e3
+        if dur_us is not None and dur_us > 0:
+            if dram_rd is not None:
+                out["dram_read_tbs"] = dram_rd / (dur_us * 1e6)
+            if dram_wr is not None:
+                out["dram_write_tbs"] = dram_wr / (dur_us * 1e6)
+            if dram_rd is not None or dram_wr is not None:
+                out["dram_total_tbs"] = ((dram_rd or 0.0) + (dram_wr or 0.0)) / (dur_us * 1e6)
+        if active_max_sm is not None and active_max_sm > 0 and (dram_rd is not None or dram_wr is not None):
+            out["dram_bytes_per_clk"] = ((dram_rd or 0.0) + (dram_wr or 0.0)) / active_max_sm
         if xbar_rd is not None:
             out["xbar_read_bytes"] = xbar_rd
             if active_sum is not None and active_sum > 0:
@@ -1674,7 +1705,16 @@ class Run:
         elif name in ("pc_sass", "pc_sass_by_role"):
             self._load_table(con, "pc_agg")
             self._load_table(con, "sass")
-            con.execute(self._FIXED_VIEW_DDL[name])
+            con.execute(f"DROP TABLE IF EXISTS {name}")
+            con.execute(self._FIXED_TABLE_DDL[name])
+            with con:
+                con.execute(self._MATERIALIZED_PC_SASS_SQL[name])
+            if name == "pc_sass":
+                con.execute("CREATE INDEX IF NOT EXISTS idx_pc_sass_func_off ON pc_sass(func, pc_offset)")
+                con.execute("CREATE INDEX IF NOT EXISTS idx_pc_sass_role ON pc_sass(role, samples DESC)")
+            else:
+                con.execute("CREATE INDEX IF NOT EXISTS idx_pc_sass_by_role_fr ON pc_sass_by_role(func, role, samples DESC)")
+                con.execute("CREATE INDEX IF NOT EXISTS idx_pc_sass_by_role_off ON pc_sass_by_role(func, role, pc_offset)")
             self._schema_tables.add(name)
         elif name == "op_marks":
             con.execute("CREATE TABLE IF NOT EXISTS op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)")
@@ -1866,9 +1906,9 @@ class Run:
 
     _ALL_TABLES = ("launches", "pc", "pc_agg", "samples", "units_meta", "units", "sass", "pc_sass", "pc_sass_by_role", "op_marks", "ops", "tensors", "floors", "roles")
 
-    _FIXED_VIEW_DDL: dict[str, str] = {
+    _MATERIALIZED_PC_SASS_SQL: dict[str, str] = {
         "pc_sass": (
-            "CREATE VIEW IF NOT EXISTS pc_sass AS "
+            "INSERT INTO pc_sass "
             "WITH agg AS ("
             "  SELECT func, pc_offset, role, stall, SUM(samples) AS samples "
             "  FROM pc_agg GROUP BY func, pc_offset, role, stall"
@@ -1896,7 +1936,7 @@ class Run:
             "ORDER BY a.samples DESC, a.pc_offset ASC"
         ),
         "pc_sass_by_role": (
-            "CREATE VIEW IF NOT EXISTS pc_sass_by_role AS "
+            "INSERT INTO pc_sass_by_role "
             "WITH agg AS ("
             "  SELECT func, role, pc_offset, stall, SUM(samples) AS samples "
             "  FROM pc_agg GROUP BY func, role, pc_offset, stall"
@@ -1936,18 +1976,14 @@ class Run:
         "units_meta": "CREATE TABLE IF NOT EXISTS units_meta(counter_idx INT, metric TEXT, num_units INT, max_recs INT, scale REAL, exact INT, dies INT, unit_domain TEXT, per_sm_divisor REAL)",
         "units": "CREATE TABLE IF NOT EXISTS units(seg INT, range_idx INT, t_start_ns INT, t_end_ns INT, counter_idx INT, metric TEXT, unit_idx INT, slot INT, die INT, raw_val INT, val REAL)",
         "sass": "CREATE TABLE IF NOT EXISTS sass(func TEXT, pc_offset INT, op TEXT, text TEXT, hex TEXT, ctl_hex TEXT, ctl_stall INT, ctl_yield INT, ctl_wb INT, ctl_rb INT, ctl_wait_mask INT)",
+        "pc_sass": "CREATE TABLE IF NOT EXISTS pc_sass(func TEXT, pc_offset INT, pc_hex TEXT, role TEXT, stall TEXT, samples INT, pct_of_func REAL, inst TEXT, ctl_stall INT, ctl_yield INT, ctl_wb INT, ctl_rb INT, ctl_wait_mask INT, op TEXT)",
+        "pc_sass_by_role": "CREATE TABLE IF NOT EXISTS pc_sass_by_role(func TEXT, role TEXT, pc_offset INT, pc_hex TEXT, stall TEXT, samples INT, pct_of_role REAL, pct_of_func REAL, inst TEXT, ctl_stall INT, ctl_yield INT, ctl_wb INT, ctl_rb INT, ctl_wait_mask INT, op TEXT)",
         "op_marks": "CREATE TABLE IF NOT EXISTS op_marks(sm_id INT, op_id INT, t_ns INT, pm0 INT, pm1 INT, pm2 INT, pm3 INT)",
     }
 
     def _ensure_table_schema(self, con: sqlite3.Connection, name: str) -> None:
         """Create table DDL without populating millions of rows (used by sqlite_master / PRAGMA table_info)."""
         if name in self._schema_tables or name in self._loaded_tables:
-            return
-        if name in self._FIXED_VIEW_DDL:
-            self._ensure_table_schema(con, "pc_agg")
-            self._ensure_table_schema(con, "sass")
-            con.execute(self._FIXED_VIEW_DDL[name])
-            self._schema_tables.add(name)
             return
         if name in self._FIXED_TABLE_DDL:
             con.execute(self._FIXED_TABLE_DDL[name])
@@ -2018,11 +2054,92 @@ class Run:
         return self._db
 
     def sql(self, query: str) -> list[dict[str, Any]]:
-        """Run any SQL query over pc_agg, pc, samples, units, units_meta, sass, launches, ops, tensors (lazy-loaded)."""
+        """Run any SQL query over pc_agg, pc, pc_sass, pc_sass_by_role, samples, units, units_meta, sass, launches, ops, tensors (lazy-loaded)."""
         data_t, schema_t = self._referenced_sql_tables(query)
         con = self._build_db(data_t, schema_only=schema_t)
         cur = con.execute(query)
         return [dict(r) for r in cur.fetchall()]
+
+    def pc_hotblocks(
+        self,
+        role: str | None = None,
+        *,
+        func: str | None = None,
+        block_bytes: int = 512,
+        l1i_bytes: int = 32768,
+        top: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate hot aligned code blocks and L1I modulo set-aliasing from materialized `pc_sass_by_role`.
+
+        Args:
+            role: Optional exact role filter (e.g. `"D"`, `"ML"`).
+            func: Optional kernel name exact/substring filter.
+            block_bytes: Code-block alignment size in bytes (default `512`).
+            l1i_bytes: L1I cache modulo window in bytes for set-conflict grouping (default `32768` = 32 KB).
+            top: Optional maximum number of hottest blocks to return.
+        """
+        if block_bytes <= 0:
+            raise ValueError(f"block_bytes must be > 0, got {block_bytes}")
+        if l1i_bytes <= 0:
+            raise ValueError(f"l1i_bytes must be > 0, got {l1i_bytes}")
+        rows = self.sql("SELECT func, role, pc_offset, stall, samples FROM pc_sass_by_role")
+        if role is not None:
+            rows = [r for r in rows if r["role"] == role]
+        if func is not None and func != "":
+            rows = [r for r in rows if r["func"] == func or func in r["func"]]
+        if not rows:
+            return []
+
+        scope_tot: dict[tuple[str, str], int] = {}
+        blk_samples: dict[tuple[str, str, int], int] = {}
+        blk_no_inst: dict[tuple[str, str, int], int] = {}
+        blk_pcs: dict[tuple[str, str, int], set[int]] = {}
+        blk_stalls: dict[tuple[str, str, int], dict[str, int]] = {}
+        set_blocks: dict[tuple[str, str, int], set[int]] = {}
+
+        for r in rows:
+            fn = str(r["func"])
+            rl = str(r["role"])
+            off = int(r["pc_offset"])
+            st = str(r["stall"])
+            n = int(r["samples"])
+            baddr = (off // block_bytes) * block_bytes
+            lset = (baddr % l1i_bytes) // block_bytes
+            sk = (fn, rl)
+            bk = (fn, rl, baddr)
+            scope_tot[sk] = scope_tot.get(sk, 0) + n
+            blk_samples[bk] = blk_samples.get(bk, 0) + n
+            if st == "no_instructions":
+                blk_no_inst[bk] = blk_no_inst.get(bk, 0) + n
+            blk_pcs.setdefault(bk, set()).add(off)
+            sm = blk_stalls.setdefault(bk, {})
+            sm[st] = sm.get(st, 0) + n
+            set_blocks.setdefault((fn, rl, lset), set()).add(baddr)
+
+        out: list[dict[str, Any]] = []
+        for (fn, rl, baddr), n in sorted(blk_samples.items(), key=lambda kv: (-kv[1], kv[0][2], kv[0][0], kv[0][1])):
+            bk = (fn, rl, baddr)
+            lset = (baddr % l1i_bytes) // block_bytes
+            ni = blk_no_inst.get(bk, 0)
+            stot = scope_tot[(fn, rl)]
+            st_map = blk_stalls[bk]
+            top_st = max(st_map.keys(), key=lambda k: st_map[k]) if st_map else ""
+            out.append({
+                "func": fn,
+                "role": rl,
+                "block_addr": baddr,
+                "block_hex": f"0x{baddr:04x}" if baddr >= 0 else f"-0x{-baddr:04x}",
+                "block_bytes": block_bytes,
+                "l1i_set": lset,
+                "l1i_set_alias_blocks": len(set_blocks[(fn, rl, lset)]),
+                "samples": n,
+                "pct_of_scope": round(100.0 * n / stot, 4) if stot > 0 else 0.0,
+                "no_inst_samples": ni,
+                "no_inst_pct": round(100.0 * ni / n, 4) if n > 0 else 0.0,
+                "top_stall": top_st,
+                "n_pcs": len(blk_pcs[bk]),
+            })
+        return out[:top] if (top is not None and top > 0) else out
 
     def export_npz(self, path: str | Path) -> Path:
         arrays: dict[str, Any] = {}

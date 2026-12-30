@@ -2051,6 +2051,169 @@ def test_issue43_multiprocess_hash_resolution_and_func_at_roles():
         ]
 
 
+def test_issue44_hbm_bw_floors_nonneg_pc_base_and_hotblocks():
+    """Issue #44: Run.floors() HBM BW fields for 0-MMA kernels, non-negative _calibrate_pc_base guard, materialized pc_sass tables + pc_hotblocks()."""
+    from argus.pma import _calibrate_pc_base
+
+    def _write_u1(path: Path, t0: int, t1: int, specs: list[tuple[str, int, int, float, list[int], list[int]]]) -> None:
+        buf = bytearray(b"ARGUSU1\x00" + struct.pack("<II", 1, len(specs)))
+        for ci, (m, nu, mr, sc, slots, _vals) in enumerate(specs):
+            mb = m.encode()
+            buf += struct.pack("<QHHHHd", ci + 1, nu, mr, len(slots), len(mb), sc) + mb
+            buf += np.array(slots, dtype=np.uint16).tobytes()
+        buf += np.array([t0], dtype=np.uint64).tobytes()
+        buf += np.array([t1], dtype=np.uint64).tobytes()
+        for _, nu, _, _, _, vals in specs:
+            arr = np.array(vals, dtype=np.uint64)
+            buf += struct.pack("<QQ", nu, int(arr.sum())) + arr.tobytes()
+        path.write_bytes(bytes(buf))
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1) 0-MMA HBM bandwidth fields in Run.floors() (single-range, sum, avg, median, and timestamp fallback)
+        p = Path(td) / "zero_mma"
+        p.mkdir()
+        (p / "cap_launches.jsonl").write_text(
+            json.dumps({"kind": "range", "range": 0, "kernel": "rmsnorm_0mma", "samples": 1, "wall_us": 500.0}) + "\n"
+            + json.dumps({"kind": "range", "range": 1, "kernel": "adamw_0mma", "samples": 1, "wall_us": 1000.0}) + "\n"
+        )
+        # r0: 1.5 GB R + 1.5 GB W = 3.0 GB in 500 us -> 3.0 TB/s R, 3.0 TB/s W, 6.0 TB/s total; active_max_sm=1e6 -> 3000 B/clk
+        _write_u1(p / "cap_units_r0.bin", 0, 500_000, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [1_000_000, 1_000_000]),
+            ("sm__pipe_tensor_cycles_active.sum", 8, 8, 1.0, list(range(8)), [0] * 8),
+            ("dram__bytes_read.sum", 2, 2, 1.0, [0, 1], [750_000_000, 750_000_000]),
+            ("dram__bytes_write.sum", 2, 2, 1.0, [0, 1], [750_000_000, 750_000_000]),
+        ])
+        # r1: 4.0 GB R + 2.0 GB W = 6.0 GB in 1000 us -> 4.0 TB/s R, 2.0 TB/s W, 6.0 TB/s total; active_max_sm=2e6 -> 3000 B/clk
+        _write_u1(p / "cap_units_r1.bin", 1_000_000, 2_000_000, [
+            ("sm__cycles_active.sum", 2, 2, 1.0, [0, 1], [2_000_000, 2_000_000]),
+            ("sm__pipe_tensor_cycles_active.sum", 8, 8, 1.0, list(range(8)), [0] * 8),
+            ("dram__bytes_read.sum", 2, 2, 1.0, [0, 1], [2_000_000_000, 2_000_000_000]),
+            ("dram__bytes_write.sum", 2, 2, 1.0, [0, 1], [1_000_000_000, 1_000_000_000]),
+        ])
+        r = argus.open(p, tag="cap")
+        f0 = r.floors(0)
+        assert f0["cmfu_active"] == 0.0
+        assert abs(f0["dram_read_tbs"] - 3.0) < 1e-9
+        assert abs(f0["dram_write_tbs"] - 3.0) < 1e-9
+        assert abs(f0["dram_total_tbs"] - 6.0) < 1e-9
+        assert abs(f0["dram_bytes_per_clk"] - 3000.0) < 1e-9
+
+        fs = r.floors("sum")
+        # Summed: 5.5 GB R + 3.5 GB W = 9.0 GB in 1500 us -> 3.6667 R, 2.3333 W, 6.0 total
+        assert abs(fs["dram_read_tbs"] - (5.5 / 1.5)) < 1e-9
+        assert abs(fs["dram_write_tbs"] - (3.5 / 1.5)) < 1e-9
+        assert abs(fs["dram_total_tbs"] - 6.0) < 1e-9
+        assert abs(fs["dram_bytes_per_clk"] - 3000.0) < 1e-9
+
+        fa = r.floors("avg")
+        assert abs(fa["dram_read_tbs"] - 3.5) < 1e-9
+        assert abs(fa["dram_write_tbs"] - 2.5) < 1e-9
+        assert abs(fa["dram_total_tbs"] - 6.0) < 1e-9
+
+        # Timestamp fallback when launches.jsonl has no wall_us
+        p_ts = Path(td) / "ts_fallback"
+        p_ts.mkdir()
+        _write_u1(p_ts / "cap_units_r0.bin", 1_000_000, 1_250_000, [  # 250 us
+            ("dram__bytes_read.sum", 2, 2, 1.0, [0, 1], [500_000_000, 500_000_000]),   # 1.0 GB -> 4.0 TB/s
+            ("dram__bytes_write.sum", 2, 2, 1.0, [0, 1], [250_000_000, 250_000_000]),  # 0.5 GB -> 2.0 TB/s
+        ])
+        fts = argus.open(p_ts, tag="cap").floors(0)
+        assert abs(fts["dram_read_tbs"] - 4.0) < 1e-9
+        assert abs(fts["dram_write_tbs"] - 2.0) < 1e-9
+        assert abs(fts["dram_total_tbs"] - 6.0) < 1e-9
+
+        # 2) Negative pc_offset guard in _calibrate_pc_base on persistent 7,597-inst cubin:
+        #    1,416 samples at START: (0x0000..0x00f0) + 15,000,000 samples in main loop (0x0250..0x1da00),
+        #    where truncated CUPTI prefix (0x00..0x130) aliases densely onto shifted hot-loop PCs (0x0400..0x0530)!
+        B = 0x7F40_1000_0000
+        sass_rows = [{"func": "kmin_universal", "pc_offset": off, "op": "BAR.SYNC" if off in (0x4800, 0x9000) else "FFMA"}
+                     for off in range(0, 0x1DB00, 0x10)]
+        sass_offs = {x["pc_offset"] for x in sass_rows}
+        # Early START: samples (1,416 total, sparse across 0x0000..0x00f0) + dense hot loop at 0x0400..0x0540 + barriers at 0x4810/0x9010
+        pc_list = [B + 0x00, B + 0x40, B + 0x80, B + 0xC0]
+        w_list = [400, 350, 350, 316]  # 1,416 START: samples
+        st_list = [8, 8, 8, 8]
+        for off in range(0x0400, 0x0550, 0x10):
+            pc_list.append(B + off)
+            w_list.append(500_000)
+            st_list.append(8)
+        pc_list.extend([B + 0x4810, B + 0x9010, B + 0x1DA00])
+        w_list.extend([2_000_000, 2_000_000, 500_000])
+        st_list.extend([2, 2, 8])  # stall_key 2 = barrier on sm_100
+        pcs_arr = np.array(pc_list, dtype=np.uint64)
+        w_arr = np.array(w_list, dtype=np.int64)
+        st_arr = np.array(st_list, dtype=np.uint8)
+        # Truncated CUPTI CSV (offsets 0x00..0x130): only 4/20 hit at B, whereas B+0x0400 hits ALL 20/20!
+        trunc_cupti = {off: 100 for off in range(0x00, 0x140, 0x10)}
+        km = {2: "barrier", 8: "long_scoreboard"}
+        cal = _calibrate_pc_base(
+            pcs_arr, trunc_cupti, sass_offsets=sass_offs,
+            stalls=st_arr, keymap=km, sass_rows=sass_rows, weights=w_arr,
+        )
+        assert cal == B, f"Expected true_base {hex(B)}, got {hex(cal)} (delta={cal - B})"
+        assert int((pcs_arr.astype(np.int64) - cal).min()) == 0
+        # Also verify when CUPTI CSV is empty (pure SASS + barrier anchors, shifting +0x10 would still alias off+0x10 -> off!)
+        cal_empty = _calibrate_pc_base(
+            pcs_arr, {}, sass_offsets=sass_offs,
+            stalls=st_arr, keymap=km, sass_rows=sass_rows, weights=w_arr,
+        )
+        assert cal_empty == B, f"Empty CUPTI shifted base: {hex(cal_empty)} vs {hex(B)}"
+
+        # 3) Materialized pc_sass / pc_sass_by_role tables + Run.pc_hotblocks() L1I set-aliasing
+        p3 = Path(td) / "hotblocks"
+        p3.mkdir()
+        # Two hot 512 B blocks for Role D that alias modulo 32 KB (0x0400 and 0x8400 -> same l1i_set = 2!) + one non-aliasing block at 0x0800 (l1i_set = 4)
+        (p3 / "sass.txt").write_text(
+            "\tcode for sm_100a\n"
+            "\t\tFunction : kmin_universal\n"
+            "        /*0400*/                   FFMA R1, R2, R3, R4 ;\n"
+            "        /*0410*/                   FFMA R5, R6, R7, R8 ;\n"
+            "        /*0800*/                   IMAD R1, R1, R2, R3 ;\n"
+            "        /*8400*/                   FFMA R9, R2, R5, 1 ;\n"
+            "        /*9000*/                   BAR.SYNC 0x0 ;\n"
+        )
+        base_hb = 0x7F50_0000_0000
+        # stall_key 10 = no_instructions, 8 = long_scoreboard, 2 = barrier on sm_100
+        pkts_hb = (
+            _make_pma_pkt(1064, _enc_sm100(base_hb + 0x0400, 10, 0, 1) + _enc_sm100(base_hb + 0x0400, 10, 1, 1) + _enc_sm100(base_hb + 0x0410, 8, 2, 1))
+            + _make_pma_pkt(1064, _enc_sm100(base_hb + 0x8400, 10, 3, 1) + _enc_sm100(base_hb + 0x8400, 10, 4, 1) + _enc_sm100(base_hb + 0x0800, 8, 5, 1))
+            + _make_pma_pkt(1064, _enc_sm100(base_hb + 0x9000, 2, 8, 1) + _enc_sm100(base_hb + 0x9000, 2, 9, 1))
+        )
+        (p3 / "cap_pma.bin").write_bytes(pkts_hb)
+        (p3 / "cap_pc_r0.csv").write_text(
+            "pc_offset,reason,samples,crc,func\n"
+            f"{0x0400},no_instructions,2,1,kmin_universal\n"
+            f"{0x0410},long_scoreboard,1,1,kmin_universal\n"
+            f"{0x0800},long_scoreboard,1,1,kmin_universal\n"
+            f"{0x8400},no_instructions,2,1,kmin_universal\n"
+            f"{0x9000},barrier,2,1,kmin_universal\n"
+        )
+        (p3 / "cap_launches.jsonl").write_text(json.dumps({"kind": "pc", "range": 0, "kernel": "kmin_universal", "samples": 8}) + "\n")
+
+        r3 = argus.open(p3, tag="cap")
+        r3.set_pc_roles("kmin_universal@0-7:D,kmin_universal@8-11:ML")
+        hb_d = r3.pc_hotblocks(role="D", block_bytes=512)
+        # Verify pc_sass_by_role is materialized as a real SQLite TABLE (not re-evaluated VIEW) with zero raw pc load
+        tbl_meta = r3.sql("SELECT type FROM sqlite_master WHERE name='pc_sass_by_role'")
+        assert tbl_meta == [{"type": "table"}], f"Expected materialized table, got {tbl_meta}"
+        assert r3._pc_cache is None and "pc" not in r3._loaded_tables
+
+        assert len(hb_d) == 3
+        assert hb_d[0]["block_hex"] == "0x0400" and hb_d[0]["samples"] == 3 and hb_d[0]["n_pcs"] == 2
+        assert hb_d[0]["no_inst_samples"] == 2 and abs(hb_d[0]["no_inst_pct"] - 66.6667) < 1e-3
+        assert hb_d[0]["l1i_set"] == 2 and hb_d[0]["l1i_set_alias_blocks"] == 2
+        assert hb_d[1]["block_hex"] == "0x8400" and hb_d[1]["samples"] == 2 and hb_d[1]["no_inst_pct"] == 100.0
+        assert hb_d[1]["l1i_set"] == 2 and hb_d[1]["l1i_set_alias_blocks"] == 2
+        assert hb_d[2]["block_hex"] == "0x0800" and hb_d[2]["l1i_set"] == 4 and hb_d[2]["l1i_set_alias_blocks"] == 1
+        assert len(r3.pc_hotblocks(role="D", block_bytes=512, top=2)) == 2
+
+        # set_pc_roles invalidates materialized pc_sass_by_role cleanly
+        r3.set_pc_roles("0-11:ALL")
+        hb_all = r3.pc_hotblocks(role="ALL", block_bytes=512)
+        assert sum(x["samples"] for x in hb_all) == 8
+        assert r3.pc_hotblocks(role="D", block_bytes=512) == []
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -2082,4 +2245,5 @@ if __name__ == "__main__":
     test_issue40_floors_kernel_filter()
     test_issue42_multimodule_truncated_st_size_and_inline_pc_roles()
     test_issue43_multiprocess_hash_resolution_and_func_at_roles()
+    test_issue44_hbm_bw_floors_nonneg_pc_base_and_hotblocks()
     print("ALL argus-core unit tests PASSED!")
