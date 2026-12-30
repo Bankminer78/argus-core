@@ -1755,9 +1755,19 @@ def test_issue40_floors_kernel_filter():
         f_avg = r.floors("avg", skip=1, kernel="^kmin$")
         assert f_avg["range_indices"] == [3] and abs(f_avg["dram_read_bytes"] - 4000.0) < 1e-6
 
-        # 6) floors_all(kernel=...) and floors(None, kernel=...)
+        # 6) floors("all", kernel=...), floors(None, kernel=...), floors_all(kernel=...), and range_indices(kernel=...)
+        assert r.range_indices() == [0, 1, 2, 3, 4]
+        assert r.range_indices(kernel="^kmin$") == [2, 3]
+        assert r.range_indices(kernel="^kmin$", skip=1) == [3]
+        assert r.range_indices(kernel="kmin") == [2, 3, 4]
+        assert r.range_indices(kernel="does_not_exist") == []
         fa = r.floors(None, kernel="^kmin$")
-        assert [x["range_idx"] for x in fa] == [2, 3]
+        fa_str = r.floors("all", kernel="^kmin$")
+        assert fa_str == fa
+        assert [x["range_idx"] for x in fa_str] == [2, 3]
+        assert [x["kernel"] for x in fa_str] == ["kmin", "kmin"]
+        assert [x["range_idx"] for x in r.floors("all", skip=1, kernel="^kmin$")] == [3]
+        assert r.floors("all", kernel="does_not_exist") == []
         assert r.floors_all(kernel="does_not_exist") == []
 
         # 7) Missing kernel raises informative ValueError with available kernels; OOB index raises IndexError

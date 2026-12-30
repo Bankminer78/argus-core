@@ -604,6 +604,18 @@ class Run:
         kmap = self._range_kernel_map()
         return [rid for rid in rids if rid in kmap and self._match_kernel(kmap[rid], kernel)]
 
+    def range_indices(
+        self,
+        kernel: str | re.Pattern[str] | None = None,
+        *,
+        skip: int = 0,
+    ) -> list[int]:
+        """Return sorted captured `range_idx` integers (optionally filtered by `kernel` and skipping `skip` initial matches)."""
+        rids = self._available_range_ids()
+        if kernel is not None and kernel != "":
+            rids = self._filter_range_ids_by_kernel(rids, kernel)
+        return rids[skip:] if skip > 0 else list(rids)
+
     def floors_all(
         self,
         *,
@@ -681,23 +693,23 @@ class Run:
         skip: int = 0,
         kernel: str | re.Pattern[str] | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
-        """Return a normalized 3-floor summary dict (or list of dicts when `range_idx=None`).
+        """Return a normalized 3-floor summary dict (or list of dicts when `range_idx` is `"all"` or `None`).
 
         Args:
             range_idx:
                 - `int` (default `-1` = last launch): single captured range ID (negative indices index available ranges;
                   when `kernel` is set, indexes into the filtered list of matching launches).
+                - `"all"` or `None`: return `list[dict]` across all matching ranges (equivalent to `floors_all(skip=skip, kernel=kernel)`).
                 - `"avg"` / `"mean"` or `"median"`: aggregate across all matching ranges (after `skip` warmup ranges).
                 - `"sum"`: sum additive counters (`wall_us`, `dram_*_bytes`, `xbar_read_bytes`, `l2_*_bytes`,
                   `tc_cycles_sm_sum`, `active_cycles_sm_sum`, `active_cycles_max_sm`, ...) across all matching ranges
                   after `skip` and recompute cycle-weighted `cmfu_*`, `skew`, `d_star_ratio`, `l2_star_ratio`, and
                   `l2_warm_entry` against the step manifest (for multi-launch heterogeneous DAGs such as Fwd+Bwd).
-                - `None`: return `list[dict]` across all matching ranges (equivalent to `floors_all(skip=skip, kernel=kernel)`).
             launch: Explicit range index alias for `range_idx`.
-            skip: Number of initial warmup ranges to drop when aggregating (`"avg"`/`"median"`/`"sum"`) or listing (`None`).
+            skip: Number of initial warmup ranges to drop when aggregating (`"avg"`/`"median"`/`"sum"`) or listing (`"all"`/`None`).
             kernel: Optional kernel name filter (exact string, substring, regex string, or compiled `re.Pattern`)
-                matched against `launches.kernel` (e.g., `r.floors("sum", kernel="kmin")` or `r.floors(-1, kernel="kmin")`
-                to isolate the target kernel in multi-kernel PyTorch / FX captures).
+                matched against `launches.kernel` (e.g., `r.floors("all", kernel="kmin")`, `r.floors("sum", kernel="kmin")`,
+                or `r.floors(-1, kernel="kmin")` to isolate the target kernel in multi-kernel PyTorch / FX captures).
 
         Cycle MFU notes (CUPTI AutoRange boundary on fast kernels):
             - `cmfu_slowest_sm = tc_cycles_sm_sum / (num_sms * active_cycles_max_sm)` uses `sm__cycles_active.sum`
@@ -715,8 +727,10 @@ class Run:
 
         if launch is None and isinstance(range_idx, str):
             mode = range_idx.lower().strip()
+            if mode == "all":
+                return self.floors_all(skip=skip, kernel=kernel)
             if mode not in ("avg", "mean", "median", "sum"):
-                raise ValueError(f"Unknown range_idx aggregation {range_idx!r}; expected int, None, 'avg', 'mean', 'median', or 'sum'")
+                raise ValueError(f"Unknown range_idx aggregation {range_idx!r}; expected int, None, 'all', 'avg', 'mean', 'median', or 'sum'")
             rows = self.floors_all(skip=skip, kernel=kernel)
             if not rows:
                 if kernel is not None and kernel != "":
