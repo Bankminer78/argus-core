@@ -2345,6 +2345,78 @@ def test_issue46_negative_range_idx_units_per_sm_samples():
                 pass
 
 
+def test_issue47_no_sass_and_argus_dump_sass_env():
+    """Issue #47: capture() & CLI honor ARGUS_DUMP_SASS=0 and --no-sass (while Run.sass() stays lazy)."""
+    import io
+    import os
+    import sys
+    from unittest import mock
+    from argus.__main__ import main as cli_main
+    from argus.capture import _dump_sass_sources
+
+    with tempfile.TemporaryDirectory() as td:
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        called_log = Path(td) / "cuobjdump_calls.txt"
+        fake_sass = "\tcode for sm_100a\n\t\tFunction : k_gemm\n        /*0000*/                   EXIT ; /* 0x0 */\n"
+        stub = bin_dir / "cuobjdump"
+        stub.write_text(f"#!/bin/sh\necho \"$@\" >> {str(called_log)!r}\ncat <<'EOF'\n{fake_sass}EOF\n")
+        stub.chmod(0o755)
+        cubin = Path(td) / "dummy.cubin"
+        cubin.write_bytes(b"\x7fELF...k_gemm...")
+
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("ARGUS_")}
+        base_env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+
+        # 1) ARGUS_DUMP_SASS=0 in env skips _dump_sass_sources in capture() AND CLI
+        with mock.patch.dict(os.environ, {**base_env, "ARGUS_DUMP_SASS": "0"}, clear=True):
+            out1 = Path(td) / "env_skip"
+            argus.capture([sys.executable, "-c", "pass"], out1, mode="rm", lock_path=None, cubins=[cubin])
+            assert not (out1 / "sass.txt").exists() and not called_log.exists()
+
+            out2 = Path(td) / "cli_env_skip"
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = cli_main(["capture", "--mode", "rm", "--lock", "", "--cubin", str(cubin), "--out", str(out2), "--", sys.executable, "-c", "pass"])
+            assert rc == 0 and not (out2 / "sass.txt").exists() and not called_log.exists()
+
+            # Direct _dump_sass_sources() also honors ARGUS_DUMP_SASS=0
+            _dump_sass_sources([], out1, cubins=[cubin])
+            assert not (out1 / "sass.txt").exists() and not called_log.exists()
+
+            # Explicit dump_sass=True overrides ARGUS_DUMP_SASS=0
+            out3 = Path(td) / "explicit_true"
+            argus.capture([sys.executable, "-c", "pass"], out3, mode="rm", lock_path=None, cubins=[cubin], dump_sass=True)
+            assert (out3 / "sass.txt").exists() and "k_gemm" in (out3 / "sass.txt").read_text()
+
+        called_log.unlink()
+
+        # 2) CLI --no-sass skips disassembly even when ARGUS_DUMP_SASS is unset (or "1")
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            out4 = Path(td) / "cli_no_sass"
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = cli_main(["capture", "--mode", "rm", "--lock", "", "--no-sass", "--cubin", str(cubin), "--out", str(out4), "--", sys.executable, "-c", "pass"])
+            assert rc == 0 and not (out4 / "sass.txt").exists() and not called_log.exists()
+
+            # Saved *_mod*.cubin must NOT trigger cuobjdump during meta()/info()/topology()/pc_agg(),
+            # and still disassembles lazily on demand when Run.sass() is explicitly called
+            (out4 / "cap_mod0.cubin").write_bytes(cubin.read_bytes())
+            r4 = argus.open(out4)
+            assert r4.meta()["sass_instructions"] == 0
+            assert not (out4 / "sass.txt").exists() and not called_log.exists()
+            assert len(r4.sass()) == 1 and r4.sass()[0]["func"] == "k_gemm"
+            assert (out4 / "sass.txt").exists() and called_log.exists()
+            assert r4.meta()["sass_instructions"] == 1
+
+            # Default (no --no-sass, no ARGUS_DUMP_SASS=0) still dumps sass.txt as before
+            out5 = Path(td) / "cli_default"
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2):
+                rc2 = cli_main(["capture", "--mode", "rm", "--lock", "", "--cubin", str(cubin), "--out", str(out5), "--", sys.executable, "-c", "pass"])
+            assert rc2 == 0 and (out5 / "sass.txt").exists()
+
+
 if __name__ == "__main__":
     test_pma_sm100_and_sm120()
     test_lopdata_xor_and_units_bin_and_sql()
@@ -2379,4 +2451,5 @@ if __name__ == "__main__":
     test_issue44_hbm_bw_floors_nonneg_pc_base_and_hotblocks()
     test_issue45_flush_l2_each_range_cli_and_env()
     test_issue46_negative_range_idx_units_per_sm_samples()
+    test_issue47_no_sass_and_argus_dump_sass_env()
     print("ALL argus-core unit tests PASSED!")

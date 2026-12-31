@@ -236,31 +236,31 @@ class Run:
     def pc(self) -> np.ndarray:
         """Return exact joint PC samples structured array (sm_id, gpc, tpc, warp, seq, pc, pc_offset, stall_key, not_issued, func_id)."""
         if self._pc_cache is None:
-            p, csvs, kernel, use_rows, sass_offs, r_sl, csv_by_r, all_sr, lk = self._pc_decode_inputs()
-            self._pc_cache = (
-                decode_pma(
+            if not (self.dir / f"{self.tag}_pma.bin").exists():
+                self._pc_cache = (np.empty(0), {}, {})
+            else:
+                p, csvs, kernel, use_rows, sass_offs, r_sl, csv_by_r, all_sr, lk = self._pc_decode_inputs()
+                self._pc_cache = decode_pma(
                     p, arch=self.arch, cupti_csv=csvs or None,
                     kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None,
                     range_slices=r_sl, cupti_csv_by_range=csv_by_r,
                     all_sass_rows=all_sr or None, launches_kernels=lk,
                 )
-                if p.exists() else (np.empty(0), {}, {})
-            )
         return self._pc_cache[0]
 
     def pc_agg(self) -> np.ndarray:
         """Return stream-aggregated PC samples structured array without materializing the raw per-sample array."""
         if self._pc_agg_cache is None:
-            p, csvs, kernel, use_rows, sass_offs, r_sl, csv_by_r, all_sr, lk = self._pc_decode_inputs()
-            self._pc_agg_cache = (
-                decode_pma_agg(
+            if not (self.dir / f"{self.tag}_pma.bin").exists():
+                self._pc_agg_cache = (np.empty(0), {}, {}, 0)
+            else:
+                p, csvs, kernel, use_rows, sass_offs, r_sl, csv_by_r, all_sr, lk = self._pc_decode_inputs()
+                self._pc_agg_cache = decode_pma_agg(
                     p, arch=self.arch, cupti_csv=csvs or None,
                     kernel=kernel, sass_offsets=sass_offs, sass_rows=use_rows or None,
                     range_slices=r_sl, cupti_csv_by_range=csv_by_r,
                     all_sass_rows=all_sr or None, launches_kernels=lk,
                 )
-                if p.exists() else (np.empty(0), {}, {}, 0)
-            )
         return self._pc_agg_cache[0]
 
     def stall_keymap(self) -> dict[int, str]:
@@ -1394,6 +1394,11 @@ class Run:
             if self._pc_agg_cache is None and pma_p.exists():
                 self.pc_agg()
             pc_n = int(self._pc_agg_cache[3]) if self._pc_agg_cache else 0
+        sass_n = (
+            len(self._sass_cache)
+            if self._sass_cache is not None
+            else (len(self.sass()) if (self.dir / "sass.txt").exists() else 0)
+        )
         return {
             "dir": str(self.dir),
             "tag": self.tag,
@@ -1414,7 +1419,7 @@ class Run:
                  "unit_domain": c.unit_domain, "per_sm_divisor": c.per_sm_divisor, "exact": c.exact}
                 for c in (u.counters if u else [])
             ],
-            "sass_instructions": len(self.sass()),
+            "sass_instructions": sass_n,
             "op_marks": len(self.op_marks()),
             "has_manifest": (self.dir / "manifest.json").exists(),
         }

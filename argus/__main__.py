@@ -40,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     p_c.add_argument("--op-marks", default=None, help="Optional ArgusOpMark binary/CSV dump (copied after capture)")
     p_c.add_argument("--pc-roles", default=None, help='Optional role JSON path or inline spec (e.g. "kmin@0-7:D,kmin@8-11:ML", "0-7:D,8-11:ML", or "0x0250-0x2140:D")')
     p_c.add_argument("--cubin", action="append", default=[], help="Extra .cubin/.fatbin/.so path for SASS dump (repeatable)")
+    p_c.add_argument("--no-sass", action="store_true", help="Skip post-capture SASS disassembly (same as ARGUS_DUMP_SASS=0; Run.sass() still lazily disassembles saved *_mod*.cubin)")
     p_c.add_argument("--lock", default="/tmp/argus.lock", help="System-wide flock path (empty to disable)")
     p_c.add_argument("--retries", type=int, default=3, help="Auto-retry count on void 0-sample captures")
     p_c.add_argument("target", nargs=argparse.REMAINDER, help="Command after --")
@@ -81,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush_l2_each_range=(True if args.flush_l2_each_range else None),
                 rm_cfg=args.rm_cfg, rm_regops=args.rm_regops, manifest=args.manifest,
                 op_marks=args.op_marks, pc_roles=args.pc_roles, cubins=args.cubin or None,
+                dump_sass=(False if args.no_sass else None),
                 lock_path=args.lock or None, retries=args.retries,
             )
         except (RuntimeError, ValueError) as exc:

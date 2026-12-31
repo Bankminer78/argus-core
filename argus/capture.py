@@ -477,6 +477,8 @@ def disassemble_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
 def _dump_sass_sources(cmd: list[str], out_dir: Path, tag: str = "cap",
                        cubins: list[str | Path] | None = None,
                        kernel: str = "") -> None:
+    if os.environ.get("ARGUS_DUMP_SASS", "1") == "0":
+        return
     disassemble_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=kernel, write_file=True)
 
 
@@ -520,7 +522,7 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
             manifest: str | Path | None = None, op_marks: str | Path | None = None,
             pc_roles: str | Path | None = None,
             cubins: list[str | Path] | None = None,
-            dump_sass: bool = True, **kwargs) -> Path:
+            dump_sass: bool | None = None, **kwargs) -> Path:
     """Run `cmd` under Argus telemetry with built-in flock serialization and void-capture auto-retry."""
     out_dir = Path(out).resolve()
     missing_ancestors = _find_missing_ancestors(out_dir)
@@ -605,8 +607,12 @@ def capture(cmd: list[str], out: str | Path, *, mode: str = "pm", tag: str = "ca
                 pr_dst.write_text(json.dumps(norm_roles, indent=2) + "\n")
 
     kernel_filter = str(kwargs.get("kernel", "") or "")
-    if dump_sass:
-        _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=kernel_filter)
+    should_dump_sass = (env.get("ARGUS_DUMP_SASS", "1") != "0") if dump_sass is None else bool(dump_sass)
+    if should_dump_sass:
+        if dump_sass is True:
+            disassemble_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=kernel_filter, write_file=True)
+        else:
+            _dump_sass_sources(cmd, out_dir, tag=tag, cubins=cubins, kernel=kernel_filter)
 
     meta: dict[str, object] = {"mode": mode, "tag": tag, "cmd": cmd, "returncode": last_rc}
     if kernel_filter:
